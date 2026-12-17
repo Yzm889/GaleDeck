@@ -1,0 +1,10 @@
+/target/
+*.pdb
+*.ilk
+*.log
+/dist/*.tmp
+/dist/data
+/.galedeck-data
+/.tmp-test/
+/.tools/
+/dist/

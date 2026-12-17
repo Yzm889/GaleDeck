@@ -1,0 +1,548 @@
+//! Page compositor. Each page module draws into a top-left `Area` and
+//! registers clickable regions with the same geometry it paints.
+
+mod cooling;
+mod dashboard;
+mod diagnostics;
+mod scenarios;
+mod tuning;
+
+use super::app::{unix_ms, App, Hit, Page, SIDEBAR_W, TITLE_H};
+use super::gdi::{rgb, rgba, Canvas};
+use super::theme::{self, *};
+use crate::domain::*;
+
+#[derive(Clone, Copy, Debug)]
+pub struct Area {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+}
+
+impl Area {
+    pub fn cx(&self) -> f32 {
+        self.x + self.w / 2.0
+    }
+}
+
+impl App {
+    pub(crate) fn render(&mut self, c: &mut Canvas) {
+        c.clear(BG);
+        self.regions.clear();
+        self.curve_plot = None;
+        // Ambient light: a very restrained lime glow behind the content edge.
+        c.fill_round_h(SIDEBAR_W, 0.0, 360.0, 1.0, 0.0, a(LIME, 70), a(LIME, 0));
+        self.draw_sidebar(c);
+        let top = TITLE_H + 24.0;
+        let area = Area {
+            x: SIDEBAR_W + 32.0,
+            y: top,
+            w: (self.canvas_w as f32 - SIDEBAR_W - 64.0).max(860.0),
+            h: (self.canvas_h as f32 - top - 24.0).max(560.0),
+        };
+        match self.page {
+            Page::Dashboard => dashboard::render(self, c, area),
+            Page::Cooling => cooling::render(self, c, area),
+            Page::Scenarios => scenarios::render(self, c, area),
+            Page::Tuning => tuning::render(self, c, area),
+            Page::Diagnostics => diagnostics::render(self, c, area),
+        }
+        self.draw_toast(c);
+    }
+
+    fn draw_sidebar(&mut self, c: &mut Canvas) {
+        let h = self.canvas_h as f32;
+        c.fill_rect(0.0, 0.0, SIDEBAR_W, h, SIDEBAR);
+        c.fill_rect(SIDEBAR_W - 1.0, 0.0, 1.0, h, rgb(21, 31, 44));
+
+        // Brand mark: layered G + fan blades inside a lime tile.
+        let bx = 26.0;
+        let by = 30.0;
+        c.fill_round_diag(
+            bx,
+            by,
+            38.0,
+            38.0,
+            11.0,
+            rgb(210, 255, 104),
+            rgb(138, 226, 58),
+        );
+        icon(c, bx + 19.0, by + 19.0, 10.5, LIME_INK, Icon::Fan);
+        c.text(
+            "GaleDeck",
+            bx + 50.0,
+            by - 1.0,
+            20.0,
+            TEXT,
+            true,
+            SANS,
+            LEFT,
+        );
+        c.text(
+            "游匣性能中枢",
+            bx + 50.0,
+            by + 25.0,
+            10.5,
+            MUTED,
+            false,
+            SANS,
+            LEFT,
+        );
+        c.fill_rect(24.0, 88.0, SIDEBAR_W - 48.0, 1.0, rgb(22, 32, 46));
+
+        c.text("工作台", 30.0, 108.0, 10.5, DIM, true, SANS, LEFT);
+        let items = [
+            (Page::Dashboard, "性能总览", "OVERVIEW", Icon::Grid),
+            (Page::Cooling, "散热工坊", "THERMALS", Icon::Fan),
+        ];
+        let mut y = 132.0;
+        for (idx, (page, label, en, ic)) in items.iter().enumerate() {
+            self.nav_item(c, 14.0, y, *page, label, en, *ic, idx + 1);
+            y += 50.0;
+            if idx == 0 {
+                // second group header comes after all "workbench" items; handled below
+            }
+        }
+        // The nav is intentionally grouped: overview/cooling, then control, then system.
+        // We already drew the first two; re-drawing headers below keeps code compact.
+        let _ = y;
+        c.text("场景与调校", 30.0, 248.0, 10.5, DIM, true, SANS, LEFT);
+        self.nav_item(
+            c,
+            14.0,
+            270.0,
+            Page::Scenarios,
+            "场景中心",
+            "SCENARIOS",
+            Icon::Layers,
+            3,
+        );
+        self.nav_item(
+            c,
+            14.0,
+            320.0,
+            Page::Tuning,
+            "电源调校",
+            "POWER TUNING",
+            Icon::Sliders,
+            4,
+        );
+        c.text("系统", 30.0, 386.0, 10.5, DIM, true, SANS, LEFT);
+        self.nav_item(
+            c,
+            14.0,
+            408.0,
+            Page::Diagnostics,
+            "诊断与日志",
+            "DIAGNOSTICS",
+            Icon::Pulse,
+            5,
+        );
+
+        // Bottom: device card + telemetry status.
+        let card_y = (h - 178.0).max(500.0);
+        let cx = 18.0;
+        let cw = SIDEBAR_W - 36.0;
+        c.fill_round(cx, card_y, cw, 96.0, 16.0, rgb(15, 23, 34));
+        c.stroke_round(
+            cx + 0.5,
+            card_y + 0.5,
+            cw - 1.0,
+            95.0,
+            16.0,
+            rgb(28, 41, 57),
+            1.0,
+        );
+        badge(c, cx + 30.0, card_y + 33.0, 34.0, LIME, Icon::Gamepad);
+        c.text(
+            "游匣 G 系列",
+            cx + 56.0,
+            card_y + 18.0,
+            12.5,
+            TEXT,
+            true,
+            SANS,
+            LEFT,
+        );
+        let model = short_model(&self.snap.caps);
+        c.text(
+            &model,
+            cx + 56.0,
+            card_y + 37.0,
+            10.5,
+            MUTED,
+            false,
+            SANS,
+            LEFT,
+        );
+        c.fill_rect(cx + 14.0, card_y + 59.0, cw - 28.0, 1.0, rgb(26, 38, 54));
+        let (b_col, b_txt) = if self.snap.caps.is_simulated() {
+            (CYAN, "模拟遥测")
+        } else {
+            (LIME, "真实硬件")
+        };
+        dot(c, cx + 22.0, card_y + 77.0, 3.5, b_col);
+        c.text(
+            b_txt,
+            cx + 34.0,
+            card_y + 68.0,
+            11.0,
+            TEXT_2,
+            false,
+            SANS,
+            LEFT,
+        );
+        c.text(
+            &format!("BIOS {}", trim_bios(&self.snap.caps.bios)),
+            cx + cw - 13.0,
+            card_y + 69.0,
+            10.0,
+            DIM,
+            false,
+            NUM,
+            RIGHT,
+        );
+
+        let ver_y = h - 58.0;
+        c.text(
+            concat!("GALE ", env!("CARGO_PKG_VERSION")),
+            26.0,
+            ver_y,
+            10.5,
+            MUTED,
+            true,
+            NUM,
+            LEFT,
+        );
+        c.text(
+            "开源 · 本地运行",
+            26.0,
+            ver_y + 17.0,
+            10.0,
+            DIM,
+            false,
+            SANS,
+            LEFT,
+        );
+        let (dot_col, status) = if self.fatal.is_some() {
+            (RED, "控制线程异常")
+        } else if self.snap.telemetry_ok {
+            (LIME, "遥测在线")
+        } else {
+            (ORANGE, "等待遥测")
+        };
+        dot(c, SIDEBAR_W - 82.0, ver_y + 9.0, 3.2, dot_col);
+        c.text(
+            status,
+            SIDEBAR_W - 24.0,
+            ver_y + 1.0,
+            10.0,
+            TEXT_2,
+            false,
+            SANS,
+            RIGHT,
+        );
+        let _ = unix_ms;
+    }
+
+    fn nav_item(
+        &mut self,
+        c: &mut Canvas,
+        x: f32,
+        y: f32,
+        page: Page,
+        label: &str,
+        en: &str,
+        ic: Icon,
+        num: usize,
+    ) {
+        let w = SIDEBAR_W - 28.0;
+        let h = 44.0;
+        let active = self.page == page;
+        let hovered = self.hover == Some(Hit::Nav(page));
+        if active {
+            c.fill_round_h(
+                x,
+                y,
+                w,
+                h,
+                12.0,
+                rgba(190, 255, 72, 28),
+                rgba(190, 255, 72, 7),
+            );
+            c.stroke_round(
+                x + 0.5,
+                y + 0.5,
+                w - 1.0,
+                h - 1.0,
+                12.0,
+                rgba(190, 255, 72, 62),
+                1.0,
+            );
+            c.fill_round(x, y + 11.0, 3.0, h - 22.0, 1.5, LIME);
+        } else if hovered {
+            c.fill_round(x, y, w, h, 12.0, rgb(18, 28, 41));
+        }
+        let fg = if active {
+            LIME
+        } else if hovered {
+            TEXT
+        } else {
+            MUTED
+        };
+        icon(c, x + 27.0, y + h / 2.0, 9.0, fg, ic);
+        c.text(
+            label,
+            x + 50.0,
+            y + 7.0,
+            13.5,
+            if active {
+                TEXT
+            } else if hovered {
+                TEXT
+            } else {
+                TEXT_2
+            },
+            active,
+            SANS,
+            LEFT,
+        );
+        c.text(
+            en,
+            x + 50.0,
+            y + 26.0,
+            8.0,
+            if active { a(LIME, 190) } else { DIM },
+            false,
+            NUM,
+            LEFT,
+        );
+        let num_s = format!("0{num}");
+        c.text(
+            &num_s,
+            x + w - 16.0,
+            y + 14.0,
+            10.0,
+            if active { LIME } else { DIM },
+            false,
+            NUM,
+            RIGHT,
+        );
+        self.region(x, y, w, h, Hit::Nav(page));
+    }
+
+    fn draw_toast(&mut self, c: &mut Canvas) {
+        let Some((msg, at, level)) = self.toast.clone() else {
+            return;
+        };
+        if at.elapsed() > std::time::Duration::from_millis(4600) {
+            return;
+        }
+        let accent = match level {
+            LogLevel::Good => LIME,
+            LogLevel::Warn => ORANGE,
+            LogLevel::Error => RED,
+            LogLevel::Action => CYAN,
+            LogLevel::Info => BLUE,
+        };
+        let max_w = (self.canvas_w as f32 - SIDEBAR_W - 80.0).min(720.0);
+        let tw = c.measure(&msg, 12.5, false, SANS).min(max_w - 58.0);
+        let w = tw + 58.0;
+        let x = SIDEBAR_W + (self.canvas_w as f32 - SIDEBAR_W - w) / 2.0;
+        let y = self.canvas_h as f32 - 66.0;
+        c.fill_round(x, y, w, 42.0, 13.0, rgb(19, 29, 43));
+        c.stroke_round(x + 0.5, y + 0.5, w - 1.0, 41.0, 13.0, a(accent, 130), 1.0);
+        c.fill_circle(x + 22.0, y + 21.0, 4.0, accent);
+        c.text(&msg, x + 36.0, y + 11.0, 12.5, TEXT, false, SANS, LEFT);
+    }
+}
+
+// ---------- shared telemetry helpers ----------
+
+/// Which scenario is really in effect, derived from the runtime snapshot.
+///
+/// `active_scenario == None` does not mean Balanced: it is also the state right
+/// after launch when Dell's firmware reports Custom (0x00) and GaleDeck has
+/// not taken ownership yet. Treating that as G mode (or as Balanced) made the
+/// hero and the highlighted card contradict each other. G mode is only active
+/// when GaleDeck actually owns it; bare firmware profile ids never impersonate
+/// an owned scenario here.
+pub fn effective_scenario(s: &Snapshot) -> Option<ScenarioId> {
+    if let Some(id) = s.active_scenario {
+        return Some(id);
+    }
+    match s.fan_mode {
+        FanMode::Extreme => return Some(ScenarioId::GMode),
+        FanMode::Curve | FanMode::Manual => return Some(ScenarioId::Custom),
+        FanMode::Firmware => {}
+    }
+    let p = s.thermal.profile_id;
+    if p == CUSTOM_PROFILE || p == G_MODE_PROFILE {
+        return None;
+    }
+    if p == s.caps.balanced_profile || p == BALANCED_PERF_PROFILE {
+        return Some(ScenarioId::Balanced);
+    }
+    if s.caps.find_profile(&[QUIET_PROFILE]) == Some(p) {
+        return Some(ScenarioId::Quiet);
+    }
+    if s.caps.find_profile(&[POWER_SAVER_PROFILE]) == Some(p) {
+        return Some(ScenarioId::Saver);
+    }
+    None
+}
+
+pub fn short_model(caps: &DeviceCapabilities) -> String {
+    let m = caps.model.trim();
+    if m.is_empty() {
+        "Dell G Series".into()
+    } else {
+        m.to_string()
+    }
+}
+
+pub fn trim_bios(bios: &str) -> String {
+    let b = bios.trim();
+    if b.is_empty() {
+        "--".into()
+    } else if b.len() > 14 {
+        b[..14].to_string()
+    } else {
+        b.to_string()
+    }
+}
+
+pub fn cpu_sensor_info<'a>(caps: &'a DeviceCapabilities) -> Option<&'a SensorInfo> {
+    caps.sensors
+        .iter()
+        .find(|x| {
+            let l = x.label.to_ascii_lowercase();
+            l.contains("cpu") || l.contains("package") || x.label.contains("处理器")
+        })
+        .or_else(|| caps.sensors.first())
+}
+
+pub fn gpu_sensor_info<'a>(caps: &'a DeviceCapabilities) -> Option<&'a SensorInfo> {
+    caps.sensors.iter().find(|x| {
+        let l = x.label.to_ascii_lowercase();
+        l.contains("gpu") || l.contains("graphics") || x.label.contains("显卡")
+    })
+}
+
+pub fn cpu_temp_of(s: &Snapshot) -> Option<f32> {
+    cpu_sensor_info(&s.caps)
+        .and_then(|info| s.thermal.sensor(info.id))
+        .or_else(|| s.thermal.sensors.iter().find_map(|x| x.celsius))
+}
+
+pub fn gpu_temp_of(s: &Snapshot) -> Option<f32> {
+    gpu_sensor_info(&s.caps)
+        .and_then(|info| s.thermal.sensor(info.id))
+        .or_else(|| s.system.gpu.as_ref().and_then(|g| g.temp_c))
+        .or_else(|| {
+            s.caps
+                .sensors
+                .iter()
+                .find(|x| {
+                    !x.label.to_ascii_lowercase().contains("cpu") && !x.label.contains("处理器")
+                })
+                .and_then(|info| s.thermal.sensor(info.id))
+        })
+}
+
+pub fn max_temp_of(s: &Snapshot) -> Option<f32> {
+    s.thermal.max_temp().or_else(|| cpu_temp_of(s))
+}
+
+pub fn fan_rpm_of(s: &Snapshot, idx: usize) -> Option<u32> {
+    s.thermal.fans.get(idx).and_then(|f| f.rpm)
+}
+
+pub fn duty_of(s: &Snapshot, idx: usize) -> Option<u8> {
+    s.targets.get(idx).map(|t| t.percent)
+}
+
+pub fn fan_name(s: &Snapshot, idx: usize) -> String {
+    s.caps
+        .fans
+        .get(idx)
+        .map(|f| f.label.clone())
+        .filter(|l| !l.trim().is_empty())
+        .unwrap_or_else(|| {
+            if idx == 0 {
+                "CPU 风扇".into()
+            } else {
+                "GPU 风扇".into()
+            }
+        })
+}
+
+pub fn energy_bit(s: &Snapshot) -> String {
+    match s.system.on_ac {
+        true => "已接通电源".into(),
+        false => match s.system.battery_pct {
+            Some(p) => format!("电池供电 · {p:.0}%"),
+            None => "电池供电".into(),
+        },
+    }
+}
+
+pub fn ecu_power_chip(s: &Snapshot) -> (&'static str, u32) {
+    if s.system.on_ac {
+        ("AC", ORANGE)
+    } else {
+        ("DC", CYAN)
+    }
+}
+
+pub fn primary_label(id: ScenarioId) -> &'static str {
+    id.name()
+}
+
+/// Right-hand header status pill used on every page.
+pub fn header_status(
+    app: &mut App,
+    c: &mut Canvas,
+    area: &Area,
+    text: &str,
+    accent: u32,
+    right: f32,
+    y: f32,
+) {
+    let tw = c.measure(text, 11.0, false, SANS);
+    let w = tw + 46.0;
+    let x = area.x + area.w - right - w;
+    c.fill_round(x, y, w, 30.0, 15.0, a(accent, 22));
+    c.stroke_round(x + 0.5, y + 0.5, w - 1.0, 29.0, 15.0, a(accent, 80), 1.0);
+    dot(c, x + 16.0, y + 15.0, 3.0, accent);
+    c.text(text, x + 28.0, y + 7.0, 11.0, accent, false, SANS, LEFT);
+    let _ = app;
+}
+
+pub fn page_header(
+    app: &mut App,
+    c: &mut Canvas,
+    area: &Area,
+    title: &str,
+    subtitle: &str,
+    compact: bool,
+) -> f32 {
+    let y = area.y;
+    c.text(title, area.x, y - 2.0, 28.0, TEXT, true, SANS, LEFT);
+    c.text(subtitle, area.x, y + 38.0, 12.5, MUTED, false, SANS, LEFT);
+    let hh = if compact { 58.0 } else { 68.0 };
+    let _ = app;
+    hh
+}
+
+pub fn badge_text(c: &mut Canvas, text: &str, x: f32, y: f32, fg: u32, bg: u32) -> f32 {
+    chip(c, text, x, y, fg, bg, 0, 10.5)
+}
+
+pub fn free_space_label(_c: &mut Canvas, _x: f32, _y: f32) {}
+
+// Re-export often-used drawing names to submodules.
+pub use super::gdi::Point as GPoint;
+#[allow(unused_imports)]
+pub(crate) use theme::{ButtonKind, Icon};

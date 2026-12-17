@@ -1,0 +1,1470 @@
+//! The single-owner worker thread: all hardware writes, telemetry sampling,
+//! automation, rollback and CSV logging live here, never in the UI thread.
+
+use crate::backend::{compute_fan_targets, write_fan_group, Backend};
+use crate::config::{local_times, unix_ms, AppPaths, Config, Rollback};
+use crate::domain::*;
+use std::collections::VecDeque;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::PathBuf;
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+const HISTORY_CAP: usize = 7200;
+const FAN_WRITE_COOLDOWN_MS: u128 = 1200;
+/// The EC lets Custom fan targets decay if they are written only once. During
+/// G Extreme keep both channels refreshed at sub-second cadence. Telemetry
+/// sampling itself takes part of each period, so this is the worker wait.
+const EXTREME_PUMP_WAIT_MS: u64 = 320;
+
+#[derive(Clone, Debug)]
+pub enum Command {
+    Tick,
+    SetScenario(ScenarioId),
+    SetFanMode(FanMode),
+    SetManualFans {
+        cpu: u8,
+        gpu: u8,
+    },
+    SetCurve {
+        duties: Vec<u8>,
+        name: String,
+    },
+    SetAuto {
+        enabled: bool,
+        game: bool,
+        battery: bool,
+    },
+    SetPowerLink(bool),
+    ApplyPower(PowerSettings),
+    SetTelemetry(bool),
+    Refresh,
+    Restore,
+    ExportCsv {
+        path: PathBuf,
+    },
+    /// Ordering fence for programmatic clients: acknowledged only after every
+    /// command sent before it has been applied.
+    Barrier {
+        id: u64,
+    },
+    Shutdown,
+}
+
+#[derive(Clone, Debug)]
+pub enum Event {
+    Snapshot(Box<Snapshot>),
+    Log(LogEntry),
+    Fatal(String),
+    Barrier(u64),
+}
+
+pub struct WorkerHandle {
+    tx: Sender<Command>,
+    rx: Receiver<Event>,
+    join: Option<JoinHandle<()>>,
+}
+
+impl WorkerHandle {
+    pub fn send(&self, cmd: Command) -> bool {
+        self.tx.send(cmd).is_ok()
+    }
+    pub fn try_recv(&self) -> Option<Event> {
+        self.rx.try_recv().ok()
+    }
+    pub fn recv_timeout(&self, timeout: Duration) -> Option<Event> {
+        match self.rx.recv_timeout(timeout) {
+            Ok(ev) => Some(ev),
+            Err(_) => None,
+        }
+    }
+    pub fn join(mut self) {
+        let _ = self.tx.send(Command::Shutdown);
+        if let Some(j) = self.join.take() {
+            let _ = j.join();
+        }
+    }
+}
+
+impl Drop for WorkerHandle {
+    fn drop(&mut self) {
+        let _ = self.tx.send(Command::Shutdown);
+    }
+}
+
+pub fn spawn_worker(backend: Box<dyn Backend>, paths: AppPaths) -> WorkerHandle {
+    let (cmd_tx, cmd_rx) = mpsc::channel::<Command>();
+    let (ev_tx, ev_rx) = mpsc::channel::<Event>();
+    let join = thread::Builder::new()
+        .name("GaleDeck-Agent".into())
+        .spawn(move || {
+            #[cfg(windows)]
+            unsafe {
+                // RealBackend hands us COM pointers created in another thread;
+                // enter the multithreaded apartment here as well before use.
+                let _ = windows::Win32::System::Com::CoInitializeEx(
+                    None,
+                    windows::Win32::System::Com::COINIT_MULTITHREADED,
+                );
+            }
+            let cfg = Config::load(&paths);
+            let poll = Duration::from_millis(cfg.poll_ms);
+            let mut agent = match Agent::new(backend, cfg, paths, ev_tx.clone()) {
+                Ok(a) => a,
+                Err(e) => {
+                    let _ = ev_tx.send(Event::Fatal(e));
+                    return;
+                }
+            };
+            agent.tick();
+            loop {
+                // G Extreme is an active keep-alive policy, not a one-shot
+                // duty write. Poll faster while it owns the fans.
+                let wait = if agent.fan_mode == FanMode::Extreme {
+                    Duration::from_millis(EXTREME_PUMP_WAIT_MS)
+                } else {
+                    poll
+                };
+                match cmd_rx.recv_timeout(wait) {
+                    Ok(Command::Shutdown) | Err(RecvTimeoutError::Disconnected) => break,
+                    Ok(cmd) => {
+                        if !agent.handle(cmd) {
+                            break;
+                        }
+                    }
+                    Err(RecvTimeoutError::Timeout) => agent.tick(),
+                }
+            }
+        })
+        .expect("spawn GaleDeck worker");
+    WorkerHandle {
+        tx: cmd_tx,
+        rx: ev_rx,
+        join: Some(join),
+    }
+}
+
+struct Agent {
+    backend: Box<dyn Backend>,
+    caps: DeviceCapabilities,
+    cfg: Config,
+    paths: AppPaths,
+    tx: Sender<Event>,
+    power: PowerSettings,
+    power_ok: bool,
+    last_thermal: ThermalReading,
+    last_system: SystemSample,
+    telem_ok: bool,
+    last_error: Option<String>,
+    active_scenario: Option<ScenarioId>,
+    fan_mode: FanMode,
+    targets: Vec<(u8, u8)>,
+    last_applied: Vec<(u8, u8)>,
+    owned: bool,
+    last_fan_write: Option<Instant>,
+    last_rule_key: Option<String>,
+    failsafe_active: bool,
+    missing_temp_ticks: u32,
+    start: Instant,
+    seq: u64,
+    latency_ms: u64,
+    rollback_captured: bool,
+    history: VecDeque<HistoryPoint>,
+    csv_day: String,
+    csv_failed_logged: bool,
+}
+
+impl Agent {
+    fn new(
+        mut backend: Box<dyn Backend>,
+        cfg: Config,
+        paths: AppPaths,
+        tx: Sender<Event>,
+    ) -> Result<Self, String> {
+        paths
+            .ensure()
+            .map_err(|e| format!("创建数据目录失败：{e}"))?;
+        let mut caps = backend.probe()?;
+        let (power, power_ok) = match backend.read_power() {
+            Ok(p) => (p, true),
+            Err(e) => {
+                caps.power_api = false;
+                caps.power_read_error = Some(e);
+                (ScenarioId::Balanced.power().unwrap_or_default(), false)
+            }
+        };
+        let rollback_captured = Rollback::load(&paths).is_some();
+        Ok(Self {
+            backend,
+            caps,
+            cfg,
+            paths,
+            tx,
+            power,
+            power_ok,
+            last_thermal: ThermalReading::default(),
+            last_system: SystemSample::default(),
+            telem_ok: false,
+            last_error: None,
+            active_scenario: None,
+            fan_mode: FanMode::Firmware,
+            targets: Vec::new(),
+            last_applied: Vec::new(),
+            owned: false,
+            last_fan_write: None,
+            last_rule_key: None,
+            failsafe_active: false,
+            missing_temp_ticks: 0,
+            start: Instant::now(),
+            seq: 0,
+            latency_ms: 0,
+            rollback_captured,
+            history: VecDeque::with_capacity(HISTORY_CAP),
+            csv_day: String::new(),
+            csv_failed_logged: false,
+        })
+    }
+
+    fn log(&self, level: LogLevel, msg: impl Into<String>) {
+        let (_, time, _) = local_times();
+        let _ = self.tx.send(Event::Log(LogEntry {
+            time,
+            level,
+            message: msg.into(),
+        }));
+    }
+
+    /// Returns false when the worker should stop.
+    fn handle(&mut self, cmd: Command) -> bool {
+        match cmd {
+            Command::Shutdown => return false,
+            Command::Tick => self.tick(),
+            Command::SetScenario(id) => {
+                if id == ScenarioId::Custom {
+                    self.log(LogLevel::Warn, "自定义场景由散热控制页的曲线/手动模式进入");
+                } else {
+                    match self.activate_scenario(id, "手动选择") {
+                        Ok(()) => {}
+                        Err(e) => self.log(LogLevel::Error, e),
+                    }
+                }
+                self.emit_snapshot();
+            }
+            Command::SetFanMode(mode) => {
+                if let Err(e) = self.activate_fan_mode(mode) {
+                    self.log(LogLevel::Error, e);
+                }
+                self.emit_snapshot();
+            }
+            Command::SetManualFans { cpu, gpu } => {
+                self.cfg.manual_cpu = cpu.clamp(MIN_USER_FAN, 100);
+                self.cfg.manual_gpu = gpu.clamp(MIN_USER_FAN, 100);
+                if let Err(e) = self.save_cfg() {
+                    self.log(LogLevel::Warn, e);
+                }
+                if let Err(e) = self.activate_fan_mode(FanMode::Manual) {
+                    self.log(LogLevel::Error, e);
+                }
+                self.emit_snapshot();
+            }
+            Command::SetCurve { duties, name } => {
+                if duties.len() == CURVE_TEMPS.len() {
+                    self.cfg.curve = duties
+                        .into_iter()
+                        .map(|d| d.clamp(MIN_USER_FAN, 100))
+                        .collect();
+                    self.cfg.curve_name = name;
+                    if let Err(e) = self.save_cfg() {
+                        self.log(LogLevel::Warn, e);
+                    }
+                    if self.fan_mode == FanMode::Curve {
+                        if let Err(e) = self.apply_curve_now("曲线已更新") {
+                            self.log(LogLevel::Error, e);
+                        }
+                    }
+                }
+                self.emit_snapshot();
+            }
+            Command::SetAuto {
+                enabled,
+                game,
+                battery,
+            } => {
+                self.cfg.auto_enabled = enabled;
+                self.cfg.auto_game = game;
+                self.cfg.auto_battery = battery;
+                self.last_rule_key = None;
+                if let Err(e) = self.save_cfg() {
+                    self.log(LogLevel::Warn, e);
+                }
+                if enabled {
+                    self.log(
+                        LogLevel::Action,
+                        "智能场景已开启：游戏前台 → G 极速；离电 → 续航；插电日常 → 均衡（离电策略/游戏识别可按开关裁剪）",
+                    );
+                    // Re-arm so the next policy pass applies the current rule.
+                    self.run_automation();
+                } else {
+                    self.log(LogLevel::Info, "智能场景已暂停，当前硬件状态保持不变");
+                }
+                self.emit_snapshot();
+            }
+            Command::SetPowerLink(on) => {
+                self.cfg.power_link = on;
+                if let Err(e) = self.save_cfg() {
+                    self.log(LogLevel::Warn, e);
+                }
+                self.log(
+                    LogLevel::Info,
+                    if on {
+                        "Windows 电源联动已开启：切换场景时同步睿频、EPP 与频率上限"
+                    } else {
+                        "Windows 电源联动已关闭：切换场景只改 AWCC 热策略"
+                    },
+                );
+                self.emit_snapshot();
+            }
+            Command::ApplyPower(settings) => match self.apply_power_manual(settings) {
+                Ok(()) => {}
+                Err(e) => self.log(LogLevel::Error, e),
+            },
+            Command::SetTelemetry(on) => {
+                self.cfg.telemetry_log = on;
+                if let Err(e) = self.save_cfg() {
+                    self.log(LogLevel::Warn, e);
+                }
+                self.log(
+                    LogLevel::Info,
+                    if on {
+                        "CSV 遥测日志已开启"
+                    } else {
+                        "CSV 遥测日志已暂停"
+                    },
+                );
+                self.emit_snapshot();
+            }
+            Command::Refresh => match self.backend.probe() {
+                Ok(caps) => {
+                    self.caps = caps;
+                    self.log(LogLevel::Good, "已重新探测 AWCC 能力与电源接口");
+                }
+                Err(e) => self.log(LogLevel::Error, format!("重新探测失败：{e}")),
+            },
+            Command::Restore => self.restore_baseline(),
+            Command::ExportCsv { path } => self.export_csv(&path),
+            Command::Barrier { id } => {
+                let _ = self.tx.send(Event::Barrier(id));
+            }
+        }
+        true
+    }
+
+    fn save_cfg(&self) -> Result<(), String> {
+        self.cfg
+            .save(&self.paths)
+            .map_err(|e| format!("保存配置失败：{e}"))
+    }
+
+    fn ensure_rollback(&mut self) -> Result<(), String> {
+        if self.rollback_captured {
+            return Ok(());
+        }
+        let original_profile = self.last_thermal.profile_id;
+        let mut fan_boost = Vec::new();
+        for fan in &self.caps.fans {
+            let duty = self
+                .last_thermal
+                .fan(fan.id)
+                .and_then(|f| f.boost_percent)
+                .map(|v| v.clamp(MIN_USER_FAN as u32, 100) as u8)
+                .unwrap_or(self.cfg.manual_cpu);
+            fan_boost.push((fan.id, duty));
+        }
+        let rb = Rollback {
+            profile_id: original_profile,
+            fan_boost,
+            power: self.power.clone(),
+            power_valid: self.power_ok,
+        };
+        rb.save(&self.paths)?;
+        self.rollback_captured = true;
+        self.log(
+            LogLevel::Action,
+            format!(
+                "接管前快照已保存：AWCC 配置 0x{:02X}，电源策略{}",
+                original_profile,
+                if self.power_ok {
+                    "已记录"
+                } else {
+                    "不可读，恢复时将跳过"
+                }
+            ),
+        );
+        Ok(())
+    }
+
+    fn activate_scenario(&mut self, id: ScenarioId, reason: &str) -> Result<(), String> {
+        if id == ScenarioId::Custom {
+            return Err("自定义场景不能直接应用".into());
+        }
+        let Some(requested_profile) = id.awcc_profile(&self.caps) else {
+            return Err(format!("{id} 没有可用的 AWCC 配置"));
+        };
+        // G Extreme does not rely on boost offsets in 0xAB: on this platform
+        // that profile can drive the two fans unevenly. Custom (0x00) with
+        // both channels held at 100% is the verified dual-fan full-speed path.
+        let extreme = id == ScenarioId::GMode;
+        let profile = if extreme {
+            CUSTOM_PROFILE
+        } else {
+            requested_profile
+        };
+        self.ensure_rollback()?;
+        self.backend
+            .set_profile(profile)
+            .map_err(|e| format!("切换 AWCC 配置失败：{e}"))?;
+        self.last_thermal.profile_id = profile;
+        if extreme {
+            let pairs = self.extreme_targets();
+            if pairs.is_empty() {
+                self.fallback_firmware("未发现可控风扇");
+                return Err("G 极速未启动：未发现可控风扇".into());
+            }
+            if let Err(e) = write_fan_group(self.backend.as_mut(), &self.caps, &pairs) {
+                self.fallback_firmware("G 极速首次写入失败");
+                return Err(format!("G 极速首次写入失败，已回退固件托管：{e}"));
+            }
+            self.fan_mode = FanMode::Extreme;
+            self.targets = pairs.clone();
+            self.last_applied = pairs;
+            self.last_fan_write = Some(Instant::now());
+        } else {
+            self.fan_mode = FanMode::Firmware;
+            self.targets.clear();
+            self.last_applied.clear();
+            self.last_fan_write = None;
+        }
+        self.active_scenario = Some(id);
+        self.owned = true;
+        self.missing_temp_ticks = 0;
+        self.failsafe_active = false;
+        self.cfg.fan_mode = self.fan_mode;
+        let mut power_err = None;
+        if self.cfg.power_link {
+            if let Some(p) = id.power() {
+                match self.backend.write_power(&p) {
+                    Ok(()) => {
+                        self.power = p.clone();
+                        self.power_ok = true;
+                        self.cfg.power_tuning = p;
+                    }
+                    Err(e) => power_err = Some(e),
+                }
+            }
+        }
+        if let Err(e) = self.save_cfg() {
+            self.log(LogLevel::Warn, e);
+        }
+        self.log(
+            LogLevel::Good,
+            format!(
+                "{reason} → {}：AWCC 0x{profile:02X}，{}{}",
+                id.name(),
+                if extreme {
+                    "Custom 双风扇 100% 周期保活"
+                } else {
+                    "固件散热"
+                },
+                if self.cfg.power_link {
+                    if power_err.is_some() {
+                        "；Windows 电源部分失败"
+                    } else {
+                        "；Windows 电源已联动"
+                    }
+                } else {
+                    "；Windows 电源保持原样"
+                }
+            ),
+        );
+        if let Some(e) = power_err {
+            self.log(LogLevel::Warn, format!("Windows 电源调校失败：{e}"));
+        }
+        Ok(())
+    }
+
+    fn manual_targets(&self) -> Vec<(u8, u8)> {
+        self.caps
+            .fans
+            .iter()
+            .enumerate()
+            .map(|(i, f)| {
+                let d = match i {
+                    0 => self.cfg.manual_cpu,
+                    1 => self.cfg.manual_gpu,
+                    _ => self.cfg.manual_cpu.max(self.cfg.manual_gpu),
+                };
+                (f.id, d.clamp(MIN_USER_FAN, 100))
+            })
+            .collect()
+    }
+
+    fn manual_pairs(&self) -> Vec<(u8, u8)> {
+        self.manual_targets()
+    }
+
+    fn extreme_targets(&self) -> Vec<(u8, u8)> {
+        self.caps.fans.iter().map(|f| (f.id, 100)).collect()
+    }
+
+    fn activate_fan_mode(&mut self, mode: FanMode) -> Result<(), String> {
+        if mode == FanMode::Extreme {
+            return self.activate_scenario(ScenarioId::GMode, "G 极速直驱");
+        }
+        if mode == FanMode::Firmware {
+            let target = self
+                .active_scenario
+                .filter(|s| *s != ScenarioId::Custom)
+                .unwrap_or(ScenarioId::Balanced);
+            return self.activate_scenario(target, "恢复固件托管");
+        }
+        self.ensure_rollback()?;
+        if let Err(e) = self.backend.set_profile(CUSTOM_PROFILE) {
+            return Err(format!("切换到 AWCC Custom 失败：{e}"));
+        }
+        self.last_thermal.profile_id = CUSTOM_PROFILE;
+        let pairs = match mode {
+            FanMode::Manual => self.manual_targets(),
+            FanMode::Curve => {
+                if self.last_thermal.max_temp().is_none() {
+                    self.fallback_firmware("没有可用的温度传感器读数");
+                    return Err("无法启用曲线：温度传感器无读数，已回退固件托管".into());
+                }
+                compute_fan_targets(
+                    &self.caps,
+                    &self.last_thermal,
+                    FanMode::Curve,
+                    &self.cfg.curve,
+                    &self.manual_pairs(),
+                )
+                .unwrap_or_default()
+            }
+            FanMode::Firmware | FanMode::Extreme => unreachable!(),
+        };
+        if pairs.is_empty() {
+            self.fallback_firmware("没有可用风扇");
+            return Err("无法启用散热方案：未发现可控风扇".into());
+        }
+        if let Err(e) = write_fan_group(self.backend.as_mut(), &self.caps, &pairs) {
+            self.fallback_firmware("风扇写入失败");
+            return Err(format!("写入风扇失败，已回退固件托管：{e}"));
+        }
+        self.fan_mode = mode;
+        self.active_scenario = Some(ScenarioId::Custom);
+        self.owned = true;
+        self.targets = pairs.clone();
+        self.last_applied = pairs;
+        self.last_fan_write = Some(Instant::now());
+        self.missing_temp_ticks = 0;
+        self.failsafe_active = false;
+        self.last_rule_key = self.current_rule_key();
+        self.cfg.fan_mode = mode;
+        if let Err(e) = self.save_cfg() {
+            self.log(LogLevel::Warn, e);
+        }
+        self.log(
+            LogLevel::Good,
+            match mode {
+                FanMode::Curve => format!(
+                    "智能曲线已接管（{}）：CPU {}% · GPU {}%，安全阈值 {}°C",
+                    self.cfg.curve_name,
+                    self.targets.first().map(|t| t.1).unwrap_or(0),
+                    self.targets
+                        .get(1)
+                        .map(|t| t.1)
+                        .unwrap_or(self.targets[0].1),
+                    FAILSAFE_TEMP_C as u32
+                ),
+                FanMode::Manual => format!(
+                    "手动定速已接管：CPU {}% · GPU {}%（AWCC 已切换至 Custom）",
+                    self.cfg.manual_cpu, self.cfg.manual_gpu
+                ),
+                FanMode::Firmware | FanMode::Extreme => unreachable!(),
+            },
+        );
+        Ok(())
+    }
+
+    fn fallback_firmware(&mut self, reason: &str) {
+        let _ = self.backend.set_profile(self.caps.balanced_profile);
+        self.fan_mode = FanMode::Firmware;
+        self.active_scenario = Some(ScenarioId::Balanced);
+        self.last_thermal.profile_id = self.caps.balanced_profile;
+        self.targets.clear();
+        self.last_applied.clear();
+        self.failsafe_active = false;
+        self.cfg.fan_mode = FanMode::Firmware;
+        let _ = self.save_cfg();
+        self.log(
+            LogLevel::Error,
+            format!("安全回退：{reason}；已交还固件托管并切到均衡配置"),
+        );
+    }
+
+    fn apply_curve_now(&mut self, reason: &str) -> Result<(), String> {
+        if self.last_thermal.max_temp().is_none() {
+            self.missing_temp_ticks += 1;
+            if self.missing_temp_ticks >= 2 {
+                self.fallback_firmware("连续两次未读到温度");
+            }
+            return Err("温度传感器暂无读数，等待下一次采样".into());
+        }
+        let pairs = compute_fan_targets(
+            &self.caps,
+            &self.last_thermal,
+            FanMode::Curve,
+            &self.cfg.curve,
+            &self.manual_pairs(),
+        )
+        .ok_or("无法计算曲线目标")?;
+        if pairs == self.last_applied && self.last_thermal.profile_id == CUSTOM_PROFILE {
+            return Ok(());
+        }
+        if self.last_thermal.profile_id != CUSTOM_PROFILE {
+            self.backend
+                .set_profile(CUSTOM_PROFILE)
+                .map_err(|e| format!("固件配置偏离 Custom，重新切换失败：{e}"))?;
+            self.last_thermal.profile_id = CUSTOM_PROFILE;
+        }
+        write_fan_group(self.backend.as_mut(), &self.caps, &pairs)
+            .map_err(|e| format!("{reason} 写入失败：{e}"))?;
+        self.targets = pairs.clone();
+        self.last_applied = pairs;
+        self.last_fan_write = Some(Instant::now());
+        Ok(())
+    }
+
+    fn run_fan_policy(&mut self) {
+        if self.fan_mode == FanMode::Firmware {
+            return;
+        }
+        if self.fan_mode == FanMode::Extreme {
+            self.run_extreme_policy();
+            return;
+        }
+        let max_t = self.last_thermal.max_temp();
+        if max_t.is_none() {
+            self.missing_temp_ticks += 1;
+            if self.missing_temp_ticks >= 2 {
+                self.fallback_firmware("连续两次未读到温度传感器");
+            }
+            return;
+        }
+        self.missing_temp_ticks = 0;
+        let max_t = max_t.unwrap_or(0.0);
+        let hot = max_t >= FAILSAFE_TEMP_C;
+        if hot && !self.failsafe_active {
+            self.log(
+                LogLevel::Warn,
+                format!(
+                    "温度保护触发：检测到 {max_t:.0}°C（阈值 {}°C），两个风扇强制 100%",
+                    FAILSAFE_TEMP_C as u32
+                ),
+            );
+        } else if !hot && self.failsafe_active {
+            self.log(LogLevel::Good, "温度已回落至保护阈值以下，恢复曲线目标");
+        }
+        self.failsafe_active = hot;
+        let pairs = match self.fan_mode {
+            FanMode::Curve => compute_fan_targets(
+                &self.caps,
+                &self.last_thermal,
+                FanMode::Curve,
+                &self.cfg.curve,
+                &self.manual_pairs(),
+            )
+            .unwrap_or_default(),
+            FanMode::Manual => self.manual_targets(),
+            FanMode::Firmware | FanMode::Extreme => return,
+        };
+        let cooled_down = self
+            .last_fan_write
+            .map(|t| t.elapsed().as_millis() >= FAN_WRITE_COOLDOWN_MS)
+            .unwrap_or(true);
+        if pairs.is_empty() {
+            return;
+        }
+        if self.last_thermal.profile_id != CUSTOM_PROFILE {
+            if let Err(e) = self.backend.set_profile(CUSTOM_PROFILE) {
+                self.log(
+                    LogLevel::Warn,
+                    format!("热策略被外部改动，恢复 Custom 失败：{e}"),
+                );
+                return;
+            }
+            self.last_thermal.profile_id = CUSTOM_PROFILE;
+            self.last_applied.clear();
+            self.log(
+                LogLevel::Action,
+                "检测到热策略被外部改动，正在恢复 GaleDeck 散热接管",
+            );
+        }
+        if pairs == self.last_applied {
+            return;
+        }
+        // Manual changes issued by the user bypass the curve cooldown only via
+        // the explicit commands, never from this periodic path.
+        if !cooled_down {
+            return;
+        }
+        match write_fan_group(self.backend.as_mut(), &self.caps, &pairs) {
+            Ok(()) => {
+                self.targets = pairs.clone();
+                self.last_applied = pairs;
+                self.last_fan_write = Some(Instant::now());
+            }
+            Err(e) => {
+                self.log(LogLevel::Error, format!("散热目标写入失败：{e}"));
+                self.fallback_firmware("周期性风扇写入失败");
+            }
+        }
+    }
+
+    /// Keep both fans pinned to 100% on the Custom thermal table.
+    ///
+    /// Unlike Curve/Manual there is deliberately no "unchanged targets" short
+    /// circuit and no temperature gate: the EC expects fresh writes, and full
+    /// fan speed is inherently the safe choice if a temperature sensor drops.
+    fn run_extreme_policy(&mut self) {
+        let pairs = self.extreme_targets();
+        if pairs.is_empty() {
+            self.fallback_firmware("G 极速运行时未发现可控风扇");
+            return;
+        }
+        if self.last_thermal.profile_id != CUSTOM_PROFILE {
+            match self.backend.set_profile(CUSTOM_PROFILE) {
+                Ok(()) => {
+                    self.last_thermal.profile_id = CUSTOM_PROFILE;
+                    self.log(
+                        LogLevel::Action,
+                        "G 极速检测到热策略漂移，已重新锁定 Custom 并恢复双风扇满转",
+                    );
+                }
+                Err(e) => {
+                    self.log(
+                        LogLevel::Error,
+                        format!("G 极速恢复 Custom 失败，交还固件托管：{e}"),
+                    );
+                    self.fallback_firmware("G 极速无法恢复 Custom 热策略");
+                    return;
+                }
+            }
+        }
+        if let Err(e) = write_fan_group(self.backend.as_mut(), &self.caps, &pairs) {
+            self.log(LogLevel::Error, format!("G 极速保活写入失败：{e}"));
+            self.fallback_firmware("G 极速周期刷新失败");
+            return;
+        }
+        self.targets = pairs.clone();
+        self.last_applied = pairs;
+        self.last_fan_write = Some(Instant::now());
+    }
+
+    fn current_rule_key(&self) -> Option<String> {
+        if !self.cfg.auto_enabled {
+            return None;
+        }
+        let game = self.game_in_foreground();
+        let on_ac = self.last_system.on_ac;
+        let mut parts = Vec::new();
+        parts.push(if on_ac { "AC" } else { "BAT" }.to_string());
+        if self.cfg.auto_game && game.is_some() {
+            parts.push(format!(
+                "GAME:{}",
+                game.unwrap_or_default().to_ascii_lowercase()
+            ));
+        }
+        if self.cfg.auto_battery && !on_ac {
+            parts.push("SAVER".into());
+        }
+        Some(parts.join("|"))
+    }
+
+    fn game_in_foreground(&self) -> Option<String> {
+        if !self.cfg.auto_game {
+            return None;
+        }
+        let exe = self.last_system.foreground_exe.as_deref()?;
+        self.cfg
+            .game_processes
+            .iter()
+            .find(|g| g.eq_ignore_ascii_case(exe))
+            .cloned()
+    }
+
+    fn run_automation(&mut self) {
+        if !self.cfg.auto_enabled {
+            self.last_rule_key = None;
+            return;
+        }
+        let key = self.current_rule_key().unwrap_or_default();
+        if self.last_rule_key.as_deref() == Some(key.as_str()) {
+            return;
+        }
+        self.last_rule_key = Some(key);
+        let game = self.game_in_foreground();
+        let on_ac = self.last_system.on_ac;
+        let (desired, why) = if on_ac && game.is_some() {
+            (
+                Some(ScenarioId::GMode),
+                format!("检测到游戏 {} 在前台", game.unwrap_or_default()),
+            )
+        } else if !on_ac && self.cfg.auto_battery {
+            (Some(ScenarioId::Saver), "已切换为电池供电".to_string())
+        } else if on_ac {
+            (
+                Some(ScenarioId::Balanced),
+                "接通电源，回到日常状态".to_string(),
+            )
+        } else {
+            (None, String::new())
+        };
+        if let Some(id) = desired {
+            let aligned = self.active_scenario == Some(id)
+                && match id {
+                    ScenarioId::GMode => self.fan_mode == FanMode::Extreme,
+                    _ => self.fan_mode == FanMode::Firmware,
+                };
+            if !aligned {
+                if let Err(e) = self.activate_scenario(id, &why) {
+                    self.log(LogLevel::Error, format!("自动切换失败：{e}"));
+                }
+            }
+        }
+    }
+
+    fn tick(&mut self) {
+        let started = Instant::now();
+        self.seq += 1;
+        match self.backend.read_thermal() {
+            Ok(t) => {
+                self.last_thermal = t;
+                self.telem_ok = true;
+                self.last_error = None;
+            }
+            Err(e) => {
+                self.telem_ok = false;
+                self.last_error = Some(e);
+            }
+        }
+        self.last_system = self.backend.sample_system();
+        if self.telem_ok {
+            match self.backend.read_power() {
+                Ok(p) => {
+                    self.power = p;
+                    self.power_ok = true;
+                }
+                Err(e) => {
+                    self.power_ok = false;
+                    self.caps.power_read_error = Some(e);
+                }
+            }
+            self.run_automation();
+            self.run_fan_policy();
+            self.record_history();
+            if self.cfg.telemetry_log {
+                if let Err(e) = self.write_csv_row() {
+                    if !self.csv_failed_logged {
+                        self.csv_failed_logged = true;
+                        self.log(LogLevel::Warn, format!("CSV 遥测写入失败：{e}"));
+                    }
+                }
+            }
+            self.latency_ms = started.elapsed().as_millis() as u64;
+            self.emit_snapshot();
+        } else {
+            self.latency_ms = started.elapsed().as_millis() as u64;
+            self.emit_snapshot();
+            // A failed first sample is worth surfacing once per transition.
+            if self.seq == 1 {
+                if let Some(e) = &self.last_error {
+                    self.log(LogLevel::Error, format!("AWCC 遥测读取失败：{e}"));
+                }
+            }
+        }
+    }
+
+    fn record_history(&mut self) {
+        let wall_ms = unix_ms();
+        let uptime_ms = self.start.elapsed().as_millis() as u64;
+        let (_, _, sample_time) = local_times();
+        let point = HistoryPoint {
+            t_ms: uptime_ms,
+            wall_ms,
+            sample_time,
+            cpu_temp: self
+                .caps
+                .sensors
+                .first()
+                .and_then(|s| self.last_thermal.sensor(s.id))
+                .or_else(|| self.last_thermal.max_temp()),
+            gpu_temp: self
+                .caps
+                .sensors
+                .get(1)
+                .and_then(|s| self.last_thermal.sensor(s.id))
+                .or_else(|| self.last_system.gpu.as_ref().and_then(|g| g.temp_c)),
+            fan_rpms: self
+                .last_thermal
+                .fans
+                .iter()
+                .filter_map(|f| f.rpm)
+                .collect(),
+            target_duties: self.targets.iter().map(|(_, d)| *d).collect(),
+            cpu_usage: self.last_system.cpu_usage_pct,
+            gpu_util: self.last_system.gpu.as_ref().and_then(|g| g.util_pct),
+            gpu_power: self.last_system.gpu.as_ref().and_then(|g| g.power_w),
+            on_ac: self.last_system.on_ac,
+            battery_pct: self.last_system.battery_pct,
+            profile_id: self.last_thermal.profile_id,
+        };
+        if self.history.len() >= HISTORY_CAP {
+            self.history.pop_front();
+        }
+        self.history.push_back(point);
+    }
+
+    fn csv_string(&self, point: &HistoryPoint) -> String {
+        let mut fan_rpm = String::new();
+        let mut fan_duty = String::new();
+        for fan in &self.caps.fans {
+            let rpm = self
+                .last_thermal
+                .fan(fan.id)
+                .and_then(|f| f.rpm)
+                .map(|v| v.to_string())
+                .unwrap_or_default();
+            let duty = self
+                .targets
+                .iter()
+                .find(|(id, _)| *id == fan.id)
+                .map(|(_, d)| d.to_string())
+                .unwrap_or_default();
+            if !rpm.is_empty() {
+                if !fan_rpm.is_empty() {
+                    fan_rpm.push(';');
+                }
+                fan_rpm.push_str(&rpm);
+            }
+            if !duty.is_empty() {
+                if !fan_duty.is_empty() {
+                    fan_duty.push(';');
+                }
+                fan_duty.push_str(&duty);
+            }
+        }
+        let f = |v: Option<f32>| v.map(|x| format!("{x:.1}")).unwrap_or_default();
+        let gpu_t = self.last_system.gpu.as_ref().and_then(|g| g.util_pct);
+        let gpu_w = self.last_system.gpu.as_ref().and_then(|g| g.power_w);
+        format!(
+            "{:.1},{:.1},{},{},{:.1},{},{},{:.1}\n",
+            point.cpu_temp.unwrap_or(f32::NAN),
+            point.gpu_temp.unwrap_or(f32::NAN),
+            fan_rpm,
+            fan_duty,
+            point.cpu_usage,
+            f(gpu_t),
+            f(gpu_w),
+            point.battery_pct.unwrap_or(f32::NAN),
+        )
+    }
+
+    fn write_csv_row(&mut self) -> Result<(), String> {
+        let (date, _, _) = local_times();
+        if self.csv_day != date {
+            self.csv_day = date.clone();
+        }
+        let path = self
+            .paths
+            .telemetry_dir()
+            .join(format!("telemetry-{date}.csv"));
+        let new_file = !path.exists() || fs::metadata(&path).map(|m| m.len() == 0).unwrap_or(true);
+        let mut file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .map_err(|e| e.to_string())?;
+        if new_file {
+            writeln!(
+                file,
+                "time,awcc_profile,cpu_temp_c,gpu_temp_c,fan_rpms,fan_duty_targets_pct,cpu_usage_pct,gpu_usage_pct,gpu_power_w,battery_pct"
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        let Some(point) = self.history.back() else {
+            return Ok(());
+        };
+        let line = format!(
+            "{},0x{:02X},{}",
+            point.sample_time,
+            point.profile_id,
+            self.csv_string(point)
+        );
+        file.write_all(line.as_bytes()).map_err(|e| e.to_string())
+    }
+
+    fn export_csv(&self, path: &PathBuf) {
+        let result = (|| -> Result<(), String> {
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            }
+            let mut out = String::new();
+            out.push_str(&format!(
+                "# GaleDeck telemetry export | backend={} | model={} | samples={}\n",
+                self.caps.backend,
+                self.caps.model,
+                self.history.len()
+            ));
+            out.push_str("time,awcc_profile,cpu_temp_c,gpu_temp_c,fan_rpms,fan_duty_targets_pct,cpu_usage_pct,gpu_usage_pct,gpu_power_w,battery_pct\n");
+            for point in &self.history {
+                let row = self.csv_string(point);
+                out.push_str(&format!(
+                    "{},0x{:02X},{}",
+                    point.sample_time, point.profile_id, row
+                ));
+            }
+            fs::write(path, out).map_err(|e| e.to_string())
+        })();
+        match result {
+            Ok(()) => self.log(
+                LogLevel::Good,
+                format!(
+                    "已导出 {} 条遥测样本 → {}",
+                    self.history.len(),
+                    path.display()
+                ),
+            ),
+            Err(e) => self.log(LogLevel::Error, format!("导出失败：{e}")),
+        }
+    }
+
+    fn apply_power_manual(&mut self, settings: PowerSettings) -> Result<(), String> {
+        let p = settings.clamped();
+        self.ensure_rollback()?;
+        self.backend
+            .write_power(&p)
+            .map_err(|e| format!("应用 Windows 电源调校失败：{e}"))?;
+        self.power = p.clone();
+        self.power_ok = true;
+        self.cfg.power_tuning = p.clone();
+        self.owned = true;
+        if let Err(e) = self.save_cfg() {
+            self.log(LogLevel::Warn, e);
+        }
+        self.log(
+            LogLevel::Good,
+            format!(
+                "深度调校已生效：插电 睿频[{}] EPP {} 上限 {}% · 电池 睿频[{}] EPP {} 上限 {}%",
+                boost_name(p.boost_ac),
+                p.epp_ac,
+                p.max_ac,
+                boost_name(p.boost_dc),
+                p.epp_dc,
+                p.max_dc
+            ),
+        );
+        self.last_rule_key = self.current_rule_key();
+        Ok(())
+    }
+
+    fn restore_baseline(&mut self) {
+        match Rollback::load(&self.paths) {
+            Some(rb) => {
+                let mut ok = true;
+                if let Err(e) = self.backend.set_profile(rb.profile_id) {
+                    ok = false;
+                    self.log(LogLevel::Error, format!("恢复 AWCC 配置失败：{e}"));
+                }
+                if ok {
+                    self.last_thermal.profile_id = rb.profile_id;
+                }
+                if rb.profile_id == CUSTOM_PROFILE {
+                    for (fan_id, duty) in &rb.fan_boost {
+                        if let Err(e) = self.backend.set_fan_percent(*fan_id, *duty) {
+                            ok = false;
+                            self.log(LogLevel::Error, format!("恢复风扇 {fan_id} 失败：{e}"));
+                        }
+                    }
+                }
+                if rb.power_valid {
+                    if let Err(e) = self.backend.write_power(&rb.power) {
+                        ok = false;
+                        self.log(LogLevel::Error, format!("恢复 Windows 电源策略失败：{e}"));
+                    } else {
+                        self.power = rb.power.clone();
+                        self.power_ok = true;
+                    }
+                }
+                if ok {
+                    Rollback::remove(&self.paths);
+                    self.rollback_captured = false;
+                    self.owned = false;
+                    self.fan_mode = FanMode::Firmware;
+                    self.active_scenario = None;
+                    self.targets.clear();
+                    self.last_applied.clear();
+                    self.failsafe_active = false;
+                    self.last_rule_key = None;
+                    self.cfg.auto_enabled = false;
+                    self.cfg.fan_mode = FanMode::Firmware;
+                    let _ = self.save_cfg();
+                    self.log(
+                        LogLevel::Good,
+                        format!(
+                            "已恢复接管前状态：AWCC 0x{:02X}{}；自动切换已暂停",
+                            rb.profile_id,
+                            if rb.power_valid {
+                                "，Windows 电源策略已还原"
+                            } else {
+                                "，电源策略未改动"
+                            }
+                        ),
+                    );
+                } else {
+                    self.log(
+                        LogLevel::Warn,
+                        "恢复未全部完成，回滚快照仍保留，可再次点击恢复",
+                    );
+                }
+            }
+            None => {
+                // Nothing was captured: return thermal control to a safe, known firmware profile.
+                match self
+                    .backend
+                    .set_profile(self.caps.balanced_profile)
+                    .and_then(|_| {
+                        self.last_thermal.profile_id = self.caps.balanced_profile;
+                        self.cfg.auto_enabled = false;
+                        self.cfg.fan_mode = FanMode::Firmware;
+                        self.save_cfg()
+                    }) {
+                    Ok(()) => {
+                        self.fan_mode = FanMode::Firmware;
+                        self.active_scenario = None;
+                        self.targets.clear();
+                        self.last_applied.clear();
+                        self.owned = false;
+                        self.last_rule_key = None;
+                        self.log(
+                            LogLevel::Good,
+                            format!(
+                                "未发现接管记录：已将 AWCC 热策略恢复到均衡配置 0x{:02X}，电源策略保持原样",
+                                self.caps.balanced_profile
+                            ),
+                        );
+                    }
+                    Err(e) => self.log(LogLevel::Error, format!("恢复固件均衡配置失败：{e}")),
+                }
+            }
+        }
+        self.emit_snapshot();
+    }
+
+    fn emit_snapshot(&self) {
+        let snap = Snapshot {
+            seq: self.seq,
+            wall_ms: unix_ms(),
+            uptime_ms: self.start.elapsed().as_millis() as u64,
+            caps: self.caps.clone(),
+            thermal: self.last_thermal.clone(),
+            system: self.last_system.clone(),
+            power: self.power.clone(),
+            active_scenario: self.active_scenario,
+            fan_mode: self.fan_mode,
+            targets: self
+                .targets
+                .iter()
+                .map(|(fan_id, percent)| FanTarget {
+                    fan_id: *fan_id,
+                    percent: *percent,
+                })
+                .collect(),
+            owned: self.owned,
+            telemetry_ok: self.telem_ok,
+            error: self.last_error.clone(),
+            latency_ms: self.latency_ms,
+            auto_enabled: self.cfg.auto_enabled,
+            auto_game: self.cfg.auto_game,
+            auto_battery: self.cfg.auto_battery,
+            power_link: self.cfg.power_link,
+            curve: self.cfg.curve.clone(),
+            manual: vec![self.cfg.manual_cpu, self.cfg.manual_gpu],
+            telemetry_log: self.cfg.telemetry_log,
+            rollback_available: self.rollback_captured,
+            notice: None,
+        };
+        let _ = self.tx.send(Event::Snapshot(Box::new(snap)));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::backend::MockBackend;
+    use std::sync::mpsc;
+
+    fn temp_paths(tag: &str) -> AppPaths {
+        let base = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("test-data")
+            .join(format!(
+                "galedeck-test-{tag}-{}-{}",
+                std::process::id(),
+                unix_ms()
+            ));
+        AppPaths::from_base(base)
+    }
+
+    fn make_agent(tag: &str) -> (Agent, Receiver<Event>) {
+        let paths = temp_paths(tag);
+        let cfg = Config::default();
+        let (tx, rx) = mpsc::channel();
+        let agent = Agent::new(Box::new(MockBackend::new()), cfg, paths, tx).unwrap();
+        (agent, rx)
+    }
+
+    #[test]
+    fn scenario_writes_profile_power_and_captures_rollback() {
+        let (mut a, _rx) = make_agent("scenario");
+        a.tick();
+        a.activate_scenario(ScenarioId::GMode, "test").unwrap();
+        assert_eq!(a.last_thermal.profile_id, CUSTOM_PROFILE);
+        assert_eq!(a.fan_mode, FanMode::Extreme);
+        assert_eq!(a.active_scenario, Some(ScenarioId::GMode));
+        assert_eq!(a.targets, vec![(50, 100), (51, 100)]);
+        assert_eq!(a.power.boost_ac, 5);
+        assert!(a.rollback_captured);
+        assert!(Rollback::load(&a.paths).is_some());
+        assert_eq!(
+            Rollback::load(&a.paths).unwrap().profile_id,
+            BALANCED_PROFILE
+        );
+    }
+
+    #[test]
+    fn g_extreme_reapplies_full_fans_and_recovers_drift() {
+        let (mut a, _rx) = make_agent("g-extreme-pump");
+        a.tick();
+        a.activate_fan_mode(FanMode::Extreme).unwrap();
+        let first_write = a.last_fan_write.expect("first G write");
+        std::thread::sleep(Duration::from_millis(2));
+        a.tick();
+        // Identical targets must still be pushed again to keep the EC awake.
+        assert!(a.last_fan_write.expect("keep-alive write") > first_write);
+        assert_eq!(a.targets, vec![(50, 100), (51, 100)]);
+        assert_eq!(a.backend.read_thermal().unwrap().profile_id, CUSTOM_PROFILE);
+        // An external profile change is pulled back to Custom on the next tick.
+        a.backend.set_profile(G_MODE_PROFILE).unwrap();
+        a.tick();
+        assert_eq!(a.fan_mode, FanMode::Extreme);
+        assert_eq!(a.backend.read_thermal().unwrap().profile_id, CUSTOM_PROFILE);
+        assert_eq!(a.targets, vec![(50, 100), (51, 100)]);
+        // Leaving G returns to the normal firmware policy.
+        a.activate_scenario(ScenarioId::Balanced, "test").unwrap();
+        assert_eq!(a.fan_mode, FanMode::Firmware);
+        assert!(a.targets.is_empty());
+        assert_eq!(
+            a.backend.read_thermal().unwrap().profile_id,
+            BALANCED_PROFILE
+        );
+    }
+
+    #[test]
+    fn manual_fans_use_custom_and_restore_returns_to_baseline() {
+        let (mut a, _rx) = make_agent("manual");
+        a.tick();
+        a.handle(Command::SetManualFans { cpu: 72, gpu: 64 });
+        assert_eq!(a.fan_mode, FanMode::Manual);
+        assert_eq!(a.active_scenario, Some(ScenarioId::Custom));
+        assert_eq!(a.last_thermal.profile_id, CUSTOM_PROFILE);
+        assert_eq!(a.targets, vec![(50, 72), (51, 64)]);
+        a.tick();
+        assert_eq!(a.last_applied, vec![(50, 72), (51, 64)]);
+        a.restore_baseline();
+        assert_eq!(a.last_thermal.profile_id, BALANCED_PROFILE);
+        assert!(!a.rollback_captured);
+        assert_eq!(a.fan_mode, FanMode::Firmware);
+    }
+
+    #[test]
+    fn curve_mode_reacts_to_temperature_and_clamps() {
+        let (mut a, _rx) = make_agent("curve");
+        a.tick();
+        a.activate_fan_mode(FanMode::Curve).unwrap();
+        assert_eq!(a.fan_mode, FanMode::Curve);
+        assert_eq!(a.last_thermal.profile_id, CUSTOM_PROFILE);
+        let expected = eval_curve(&a.cfg.curve, a.last_thermal.sensor(257).unwrap());
+        assert_eq!(a.targets[0], (50, expected));
+        // Very low, dangerous manual commands must still clamp to 30%.
+        a.handle(Command::SetManualFans { cpu: 1, gpu: 0 });
+        assert_eq!(a.last_applied, vec![(50, 30), (51, 30)]);
+    }
+
+    #[test]
+    fn curve_failsafe_forces_full_speed() {
+        let caps = MockBackend::new().probe().unwrap();
+        let thermal = ThermalReading {
+            profile_id: 0,
+            fans: vec![],
+            sensors: vec![
+                SensorReading {
+                    id: 257,
+                    celsius: Some(95.0),
+                },
+                SensorReading {
+                    id: 262,
+                    celsius: Some(60.0),
+                },
+            ],
+        };
+        let out = compute_fan_targets(&caps, &thermal, FanMode::Curve, &CURVE_QUIET, &[]).unwrap();
+        assert_eq!(out, vec![(50, 100), (51, 100)]);
+    }
+
+    #[test]
+    fn config_roundtrip() {
+        let paths = temp_paths("config");
+        let mut cfg = Config::default();
+        cfg.curve = vec![31, 35, 49, 61, 80, 99];
+        cfg.manual_cpu = 77;
+        cfg.auto_enabled = true;
+        cfg.power_tuning.epp_ac = 12;
+        cfg.save(&paths).unwrap();
+        let got = Config::load(&paths);
+        assert_eq!(got.curve, cfg.curve);
+        assert_eq!(got.manual_cpu, 77);
+        assert!(got.auto_enabled);
+        assert_eq!(got.power_tuning.epp_ac, 12);
+    }
+
+    #[test]
+    fn curve_interpolation_boundaries_and_bad_input() {
+        let curve = [30, 40, 50, 60, 70, 100];
+        assert_eq!(eval_curve(&curve, f32::NAN), 30);
+        assert_eq!(eval_curve(&curve, 20.0), 30);
+        assert_eq!(eval_curve(&curve, 40.0), 30);
+        assert_eq!(eval_curve(&curve, 46.0), 35);
+        assert_eq!(eval_curve(&curve, 96.0), 100);
+        assert_eq!(eval_curve(&curve, 110.0), 100);
+        // Malformed curves fail loudly toward maximum cooling.
+        assert_eq!(eval_curve(&curve[..3], 60.0), 100);
+        // Below 35/25% would be clamped, never written as zero.
+        let low = [0, 1, 2, 3, 4, 5];
+        assert_eq!(eval_curve(&low, 20.0), 30);
+        assert_eq!(eval_curve(&low, 100.0), 30);
+    }
+
+    #[test]
+    fn power_settings_are_bounded_before_apply() {
+        let wild = PowerSettings {
+            boost_ac: 99,
+            boost_dc: 7,
+            epp_ac: 250,
+            epp_dc: 0,
+            max_ac: 5,
+            max_dc: 240,
+        }
+        .clamped();
+        assert_eq!(wild.boost_ac, 6);
+        assert_eq!(wild.boost_dc, 6);
+        assert_eq!(wild.epp_ac, 100);
+        assert_eq!(wild.epp_dc, 0);
+        assert_eq!(wild.max_ac, 25);
+        assert_eq!(wild.max_dc, 100);
+        let (mut a, _rx) = make_agent("power-clamp");
+        a.tick();
+        a.handle(Command::ApplyPower(wild));
+        assert_eq!(a.power, a.cfg.power_tuning);
+        assert_eq!(a.cfg.power_tuning.max_ac, 25);
+    }
+
+    #[test]
+    fn worker_applies_batched_commands_in_order_and_exports_valid_csv() {
+        use std::sync::mpsc::RecvTimeoutError;
+        let paths = temp_paths("worker");
+        let worker = spawn_worker(Box::new(MockBackend::new()), paths.clone());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut latest: Option<Snapshot> = None;
+        while latest.is_none() && Instant::now() < deadline {
+            if let Some(ev) = worker.recv_timeout(Duration::from_millis(200)) {
+                if let Event::Snapshot(s) = ev {
+                    latest = Some(*s);
+                }
+            }
+        }
+        let first_seq = latest.expect("initial snapshot").seq;
+        let duties = vec![34, 40, 48, 60, 76, 100];
+        assert!(worker.send(Command::SetCurve {
+            duties: duties.clone(),
+            name: "test".into()
+        }));
+        assert!(worker.send(Command::SetFanMode(FanMode::Curve)));
+        assert!(worker.send(Command::Tick));
+        assert!(worker.send(Command::Barrier { id: 7 }));
+        let mut latest: Option<Snapshot> = None;
+        let mut synced = false;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !synced && Instant::now() < deadline {
+            match worker.recv_timeout(Duration::from_millis(200)) {
+                Some(Event::Snapshot(s)) => latest = Some(*s),
+                Some(Event::Barrier(7)) => synced = true,
+                Some(Event::Fatal(e)) => panic!("worker fatal: {e}"),
+                Some(_) => {}
+                None => {}
+            }
+        }
+        assert!(synced, "barrier ack");
+        let snap = latest.expect("updated snapshot");
+        assert!(snap.seq > first_seq);
+        assert_eq!(snap.fan_mode, FanMode::Curve);
+        assert_eq!(snap.active_scenario, Some(ScenarioId::Custom));
+        assert!(snap.owned && snap.rollback_available);
+        assert_eq!(snap.curve, duties);
+        assert_eq!(snap.targets.len(), 2);
+        assert!(snap.targets.iter().all(|t| (30..=100).contains(&t.percent)));
+
+        let export = paths.exports_dir().join("worker.csv");
+        assert!(worker.send(Command::ExportCsv {
+            path: export.clone()
+        }));
+        assert!(worker.send(Command::Barrier { id: 8 }));
+        let mut synced = false;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !synced && Instant::now() < deadline {
+            if let Some(Event::Barrier(8)) = worker.recv_timeout(Duration::from_millis(200)) {
+                synced = true;
+            }
+        }
+        worker.join();
+        assert!(synced, "export barrier ack");
+        let text = fs::read_to_string(&export).expect("export written");
+        let rows: Vec<Vec<&str>> = text
+            .lines()
+            .filter(|l| !l.starts_with('#') && !l.is_empty())
+            .map(|l| l.split(',').collect())
+            .collect();
+        assert!(rows.len() >= 2, "header and at least one sample");
+        assert_eq!(rows[0].len(), 10);
+        assert_eq!(rows[0][0], "time");
+        assert_eq!(rows[0][9], "battery_pct");
+        for row in &rows[1..] {
+            assert_eq!(row.len(), 10, "aligned row: {row:?}");
+            row[2].parse::<f32>().expect("cpu temp numeric");
+            row[3].parse::<f32>().expect("gpu temp numeric");
+            assert!(row[1].starts_with("0x"));
+        }
+        assert_eq!(rows.last().unwrap()[1], "0x00");
+        let _ = RecvTimeoutError::Timeout;
+    }
+}

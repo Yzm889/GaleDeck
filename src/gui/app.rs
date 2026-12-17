@@ -1,0 +1,1230 @@
+//! Window lifecycle, message loop, worker bridge and interaction state.
+
+use super::args::GuiArgs;
+use super::gdi::Canvas;
+use crate::agent::{spawn_worker, Command, Event, WorkerHandle};
+use crate::backend::{Backend, MockBackend, RealBackend};
+use crate::config::AppPaths;
+use crate::domain::*;
+use std::collections::VecDeque;
+use std::ffi::c_void;
+use std::path::PathBuf;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use windows::core::PCWSTR;
+use windows::Win32::Foundation::{GetLastError, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::{
+    BeginPaint, EndPaint, GetMonitorInfoW, InvalidateRect, MonitorFromWindow, UpdateWindow, HBRUSH,
+    MONITORINFO, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY, PAINTSTRUCT,
+};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::HiDpi::{
+    GetDpiForSystem, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+};
+use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
+use windows::Win32::UI::WindowsAndMessaging::*;
+
+pub const SIDEBAR_W: f32 = 242.0;
+pub const TITLE_H: f32 = 62.0;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Page {
+    Dashboard = 0,
+    Cooling = 1,
+    Scenarios = 2,
+    Tuning = 3,
+    Diagnostics = 4,
+}
+
+impl Page {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "overview" | "dashboard" | "home" | "首页" | "总览" => Some(Page::Dashboard),
+            "cooling" | "fan" | "curve" | "散热" | "风扇" => Some(Page::Cooling),
+            "scenarios" | "profiles" | "modes" | "场景" | "模式" => Some(Page::Scenarios),
+            "tuning" | "power" | "调校" => Some(Page::Tuning),
+            "diagnostics" | "logs" | "about" | "诊断" => Some(Page::Diagnostics),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SliderId {
+    ManualCpu,
+    ManualGpu,
+    Curve(usize),
+    EppAc,
+    EppDc,
+    MaxAc,
+    MaxDc,
+}
+
+impl SliderId {
+    pub fn is_power(self) -> bool {
+        matches!(
+            self,
+            SliderId::EppAc | SliderId::EppDc | SliderId::MaxAc | SliderId::MaxDc
+        )
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Hit {
+    Nav(Page),
+    ChartTab(u8),
+    Scenario(ScenarioId),
+    FanMode(FanMode),
+    CurvePreset(u8),
+    ApplyCurve,
+    Slider(SliderId),
+    ApplyManual,
+    Refresh,
+    Restore,
+    Export,
+    OpenData,
+    Telemetry,
+    ClearLogs,
+    AutoMain,
+    AutoGame,
+    AutoBattery,
+    PowerLink,
+    BoostAc(u32),
+    BoostDc(u32),
+    ApplyPower,
+    ResetPower,
+    PowerPreset(u8),
+    WinMin,
+    WinMax,
+    WinClose,
+}
+
+#[derive(Clone, Debug)]
+pub struct Region {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+    pub hit: Hit,
+}
+
+pub fn unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+pub fn clock_from_ms(ms: u64) -> String {
+    // Display time in Asia/Shanghai (UTC+8) without pulling in a timezone crate.
+    let secs = ms / 1000 + 8 * 3600;
+    let day = secs % 86400;
+    format!("{:02}:{:02}:{:02}", day / 3600, (day % 3600) / 60, day % 60)
+}
+
+pub struct App {
+    pub(crate) hwnd: HWND,
+    pub(crate) worker: WorkerHandle,
+    pub(crate) paths: AppPaths,
+    pub(crate) args: GuiArgs,
+    pub(crate) canvas_w: i32,
+    pub(crate) canvas_h: i32,
+    /// Physical pixels per logical layout unit (Windows DPI / 96).
+    pub(crate) scale: f32,
+    pub(crate) page: Page,
+    pub(crate) snap: Snapshot,
+    pub(crate) history: VecDeque<HistoryPoint>,
+    pub(crate) logs: VecDeque<LogEntry>,
+    pub(crate) regions: Vec<Region>,
+    pub(crate) hover: Option<Hit>,
+    pub(crate) drag: Option<SliderId>,
+    pub(crate) drag_range: (f32, f32),
+    pub(crate) curve_plot: Option<(f32, f32, f32, f32)>,
+    pub(crate) started: Instant,
+    pub(crate) fatal: Option<String>,
+    pub(crate) toast: Option<(String, Instant, LogLevel)>,
+    pub(crate) curve_draft: Vec<u8>,
+    pub(crate) curve_name: String,
+    pub(crate) manual_draft: [u8; 2],
+    pub(crate) manual_dirty: bool,
+    pub(crate) power_draft: PowerSettings,
+    pub(crate) power_dirty: bool,
+    pub(crate) power_ignore_until: Option<Instant>,
+    pub(crate) chart_tab: u8,
+    pub(crate) log_scroll: usize,
+    pub(crate) action_sent: bool,
+    pub(crate) demo_seeded: bool,
+    pub(crate) screenshot_done: bool,
+    pub(crate) synced_once: bool,
+    pub(crate) close_requested: bool,
+}
+
+impl App {
+    fn new(hwnd: HWND, worker: WorkerHandle, paths: AppPaths, args: GuiArgs) -> Self {
+        let page = args
+            .page
+            .as_deref()
+            .and_then(Page::parse)
+            .unwrap_or(Page::Dashboard);
+        Self {
+            hwnd,
+            worker,
+            paths,
+            canvas_w: 0,
+            canvas_h: 0,
+            scale: 1.0,
+            page,
+            snap: placeholder_snapshot(),
+            history: VecDeque::new(),
+            logs: VecDeque::new(),
+            regions: Vec::new(),
+            hover: None,
+            drag: None,
+            drag_range: (0.0, 1.0),
+            curve_plot: None,
+            started: Instant::now(),
+            fatal: None,
+            toast: None,
+            curve_draft: CURVE_BALANCED.to_vec(),
+            curve_name: "均衡".into(),
+            manual_draft: [58, 58],
+            manual_dirty: false,
+            power_draft: PowerSettings::default(),
+            power_dirty: false,
+            power_ignore_until: None,
+            chart_tab: 0,
+            log_scroll: 0,
+            action_sent: false,
+            demo_seeded: false,
+            screenshot_done: false,
+            synced_once: false,
+            close_requested: false,
+            args,
+        }
+    }
+
+    pub(crate) fn region(&mut self, x: f32, y: f32, w: f32, h: f32, hit: Hit) {
+        self.regions.push(Region { x, y, w, h, hit });
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn is_hover(&self, hit: Hit) -> bool {
+        self.hover == Some(hit) || self.drag == drag_of(hit)
+    }
+
+    fn hit_at(&self, x: f32, y: f32) -> Option<Region> {
+        self.regions
+            .iter()
+            .rev()
+            .find(|r| x >= r.x && x <= r.x + r.w && y >= r.y && y <= r.y + r.h)
+            .cloned()
+    }
+
+    pub(crate) fn toast(&mut self, msg: impl Into<String>, level: LogLevel) {
+        self.toast = Some((msg.into(), Instant::now(), level));
+    }
+
+    fn send(&mut self, cmd: Command) {
+        if !self.worker.send(cmd) {
+            self.toast("控制线程未响应，请刷新或重启", LogLevel::Error);
+        }
+    }
+
+    fn invalidate(&self) {
+        unsafe {
+            let _ = InvalidateRect(Some(self.hwnd), None, false);
+        }
+    }
+
+    // ---------- worker events ----------
+
+    fn process_worker(&mut self) {
+        let mut changed = false;
+        while let Some(ev) = self.worker.try_recv() {
+            changed = true;
+            match ev {
+                Event::Snapshot(s) => self.on_snapshot(*s),
+                Event::Log(l) => {
+                    let level = l.level;
+                    let msg = l.message.clone();
+                    self.logs.push_back(l);
+                    while self.logs.len() > 240 {
+                        self.logs.pop_front();
+                    }
+                    if matches!(level, LogLevel::Warn | LogLevel::Error) {
+                        self.toast(msg, level);
+                    }
+                }
+                Event::Fatal(msg) => {
+                    self.fatal = Some(msg.clone());
+                    self.toast(msg, LogLevel::Error);
+                }
+                Event::Barrier(_) => {}
+            }
+        }
+        if changed {
+            self.invalidate();
+        }
+        if let Some((_, at, _)) = &self.toast {
+            if at.elapsed() > Duration::from_millis(4600) {
+                self.toast = None;
+                self.invalidate();
+            }
+        }
+    }
+
+    fn on_snapshot(&mut self, s: Snapshot) {
+        let first = !self.synced_once;
+        if first {
+            self.synced_once = true;
+            self.curve_draft = s.curve.clone();
+            if self.curve_draft.len() != CURVE_TEMPS.len() {
+                self.curve_draft = CURVE_BALANCED.to_vec();
+            }
+            self.curve_name = curve_name_for(&self.curve_draft);
+            if s.manual.len() >= 2 {
+                self.manual_draft = [s.manual[0], s.manual[1]];
+            }
+            self.power_draft = s.power.clone();
+            if self.args.demo_history > 0 {
+                self.seed_demo_history(&s);
+                self.demo_seeded = true;
+            } else {
+                self.push_history(&s);
+            }
+        } else if self.args.demo_history == 0 || s.wall_ms != self.snap.wall_ms {
+            self.push_history(&s);
+        }
+        let prev_error = self.snap.error.clone();
+        let prev_notice = self.snap.notice.clone();
+        self.snap = s;
+        if !first {
+            if self.snap.error.is_some() && self.snap.error != prev_error {
+                if let Some(e) = self.snap.error.clone() {
+                    self.toast(e, LogLevel::Error);
+                }
+            } else if self.snap.notice.is_some() && self.snap.notice != prev_notice {
+                if let Some(n) = self.snap.notice.clone() {
+                    self.toast(n, LogLevel::Action);
+                }
+            }
+            let dragging_curve = matches!(self.drag, Some(SliderId::Curve(_)));
+            if !dragging_curve && self.snap.curve.len() == CURVE_TEMPS.len() {
+                self.curve_draft = self.snap.curve.clone();
+                self.curve_name = curve_name_for(&self.curve_draft);
+            }
+            if !self.manual_dirty && self.snap.manual.len() >= 2 {
+                self.manual_draft = [self.snap.manual[0], self.snap.manual[1]];
+            }
+            let ignore_power = self
+                .power_ignore_until
+                .map(|t| Instant::now() < t)
+                .unwrap_or(false);
+            if !self.power_dirty && !ignore_power && !matches!(self.drag, Some(d) if d.is_power()) {
+                self.power_draft = self.snap.power.clone();
+            }
+        }
+        self.invalidate();
+    }
+
+    fn push_history(&mut self, s: &Snapshot) {
+        let p = history_from_snapshot(s);
+        self.history.push_back(p);
+        while self.history.len() > 7200 {
+            self.history.pop_front();
+        }
+    }
+
+    /// Only used by the documented `--demo-history N` screenshot mode.
+    fn seed_demo_history(&mut self, s: &Snapshot) {
+        self.history.clear();
+        let n = self.args.demo_history.max(2);
+        let latest = history_from_snapshot(s);
+        let cpu_base = latest.cpu_temp.unwrap_or(62.0).clamp(48.0, 82.0);
+        let gpu_base = latest.gpu_temp.unwrap_or(58.0).clamp(46.0, 78.0);
+        let rpm0 = latest.fan_rpms.first().copied().unwrap_or(2900).max(1200);
+        let rpm1 = latest.fan_rpms.get(1).copied().unwrap_or(rpm0).max(1200);
+        for i in 0..n {
+            let f = i as f32 / (n - 1) as f32;
+            let taper = 1.0 - f;
+            let wave = (i as f32 * 0.19).sin();
+            let wave2 = (i as f32 * 0.071 + 0.8).sin();
+            let cpu = cpu_base + taper * (-8.0 + wave * 3.8) + wave2 * 1.1 * (1.0 - f * 0.3);
+            let gpu = gpu_base + taper * (-9.0 + wave2 * 4.4) + wave * 1.2 * (1.0 - f * 0.4);
+            let mut rpms = Vec::new();
+            for (k, base) in [rpm0, rpm1].iter().enumerate() {
+                let t = (f + (k as f32) * 0.08).clamp(0.0, 1.0);
+                let val =
+                    *base as f32 * (0.66 + 0.34 * t + 0.035 * (i as f32 * 0.23 + k as f32).sin());
+                rpms.push(val.max(0.0) as u32);
+            }
+            let d0 = (36.0 + 24.0 * f + wave * 1.5).clamp(30.0, 100.0) as u8;
+            let d1 = (33.0 + 20.0 * f + wave2 * 1.5).clamp(30.0, 100.0) as u8;
+            let targets = if s.caps.fans.len() >= 2 {
+                vec![d0, d1]
+            } else {
+                vec![d0]
+            };
+            let age = (n - i) as u64;
+            let h = HistoryPoint {
+                t_ms: s.uptime_ms.saturating_sub(age * 1000),
+                wall_ms: s.wall_ms.saturating_sub(age * 1000),
+                sample_time: clock_from_ms(s.wall_ms.saturating_sub(age * 1000)),
+                cpu_temp: Some(cpu.max(38.0)),
+                gpu_temp: Some(gpu.max(36.0)),
+                fan_rpms: rpms,
+                target_duties: targets,
+                cpu_usage: (28.0 + 20.0 * wave + 14.0 * f + 9.0 * wave2).clamp(3.0, 100.0),
+                gpu_util: Some((34.0 + 24.0 * wave2 + 30.0 * f + 7.0 * wave).clamp(2.0, 100.0)),
+                gpu_power: Some((42.0 + 58.0 * f + 11.0 * wave2).max(8.0)),
+                on_ac: s.system.on_ac,
+                battery_pct: s.system.battery_pct,
+                profile_id: s.thermal.profile_id,
+            };
+            self.history.push_back(h);
+        }
+        // Keep the newest synthetic point aligned with the current telemetry.
+        if let Some(last) = self.history.back_mut() {
+            last.cpu_temp = Some(cpu_base);
+            last.gpu_temp = Some(gpu_base);
+            last.fan_rpms = vec![rpm0, rpm1];
+            if !latest.target_duties.is_empty() {
+                last.target_duties = latest.target_duties.clone();
+            }
+        }
+        // Documentation-only visual log sample.
+        let now = s.wall_ms;
+        let demo_logs = [
+            (
+                4000,
+                LogLevel::Action,
+                "GaleDeck 控制线程就绪，遥测轮询间隔 1000 ms",
+            ),
+            (3100, LogLevel::Info, "已识别 2 路热区传感器、2 枚可控风扇"),
+            (2200, LogLevel::Good, "固件热策略读取成功：0xA0 / 均衡"),
+            (
+                1200,
+                LogLevel::Info,
+                "后台配置自动发现已启用，等待下一次采样",
+            ),
+            (300, LogLevel::Good, "初始遥测已就绪，实时曲线开始记录"),
+        ];
+        for (idx, (ago, level, msg)) in demo_logs.into_iter().enumerate() {
+            let at = now.saturating_sub(ago);
+            let _ = idx;
+            if !self.logs.iter().any(|l| l.message == msg) {
+                self.logs.push_back(LogEntry {
+                    time: clock_from_ms(at),
+                    level,
+                    message: msg.into(),
+                });
+            }
+        }
+    }
+
+    // ---------- interaction ----------
+
+    fn on_click(&mut self, x: f32, y: f32) {
+        let Some(region) = self.hit_at(x, y) else {
+            self.drag = None;
+            return;
+        };
+        let hit = region.hit;
+        match hit {
+            Hit::Nav(page) => {
+                self.page = page;
+                self.log_scroll = 0;
+                self.drag = None;
+                self.invalidate();
+            }
+            Hit::ChartTab(i) => {
+                self.chart_tab = i;
+                self.invalidate();
+            }
+            Hit::Scenario(id) => {
+                self.send(Command::SetScenario(id));
+            }
+            Hit::FanMode(mode) => {
+                self.send(Command::SetFanMode(mode));
+            }
+            Hit::CurvePreset(i) => {
+                let presets = super::theme::curve_presets();
+                if let Some((name, duties)) = presets.get(i as usize) {
+                    self.curve_draft = duties.to_vec();
+                    self.curve_name = (*name).into();
+                    self.send(Command::SetCurve {
+                        duties: duties.to_vec(),
+                        name: (*name).into(),
+                    });
+                }
+            }
+            Hit::ApplyCurve => {
+                self.send(Command::SetCurve {
+                    duties: self.curve_draft.clone(),
+                    name: self.curve_name.clone(),
+                });
+                self.send(Command::SetFanMode(FanMode::Curve));
+            }
+            Hit::Slider(id) => {
+                self.drag = Some(id);
+                self.drag_range = if let SliderId::Curve(_) = id {
+                    if let Some((px, _, pw, _)) = self.curve_plot {
+                        (px, px + pw)
+                    } else {
+                        (region.x, region.x + region.w)
+                    }
+                } else {
+                    (region.x, region.x + region.w)
+                };
+                unsafe {
+                    SetCapture(self.hwnd);
+                }
+                self.update_drag(x);
+            }
+            Hit::ApplyManual => {
+                self.send(Command::SetManualFans {
+                    cpu: self.manual_draft[0],
+                    gpu: self.manual_draft[1],
+                });
+                self.manual_dirty = false;
+            }
+            Hit::Refresh => {
+                self.send(Command::Refresh);
+                self.toast("已请求立即刷新遥测", LogLevel::Action);
+            }
+            Hit::Restore => {
+                self.send(Command::Restore);
+            }
+            Hit::Export => {
+                let name = format!("galedeck-telemetry-{}.csv", unix_ms());
+                let path = self.paths.exports_dir().join(name);
+                self.send(Command::ExportCsv { path });
+            }
+            Hit::OpenData => {
+                let _ = self.paths.ensure();
+                let _ = std::process::Command::new("explorer")
+                    .arg(&self.paths.base)
+                    .spawn();
+            }
+            Hit::Telemetry => {
+                let on = !self.snap.telemetry_log;
+                self.send(Command::SetTelemetry(on));
+                self.toast(
+                    if on {
+                        "遥测日志记录已开启"
+                    } else {
+                        "遥测日志记录已暂停"
+                    },
+                    LogLevel::Action,
+                );
+            }
+            Hit::ClearLogs => {
+                self.logs.clear();
+                self.log_scroll = 0;
+                self.invalidate();
+            }
+            Hit::AutoMain => {
+                let to = !self.snap.auto_enabled;
+                self.send(Command::SetAuto {
+                    enabled: to,
+                    game: self.snap.auto_game,
+                    battery: self.snap.auto_battery,
+                });
+            }
+            Hit::AutoGame => {
+                self.send(Command::SetAuto {
+                    enabled: self.snap.auto_enabled,
+                    game: !self.snap.auto_game,
+                    battery: self.snap.auto_battery,
+                });
+            }
+            Hit::AutoBattery => {
+                self.send(Command::SetAuto {
+                    enabled: self.snap.auto_enabled,
+                    game: self.snap.auto_game,
+                    battery: !self.snap.auto_battery,
+                });
+            }
+            Hit::PowerLink => {
+                self.send(Command::SetPowerLink(!self.snap.power_link));
+            }
+            Hit::PowerPreset(i) => {
+                let presets = [ScenarioId::Quiet, ScenarioId::Balanced, ScenarioId::GMode];
+                if let Some(Some(p)) = presets.get(i as usize).map(|s| s.power()) {
+                    self.power_draft = p.clamped();
+                    self.power_dirty = true;
+                    self.power_ignore_until = None;
+                    self.invalidate();
+                }
+            }
+            Hit::BoostAc(v) => {
+                self.ensure_power_draft();
+                self.power_draft.boost_ac = v;
+                self.power_dirty = true;
+                self.invalidate();
+            }
+            Hit::BoostDc(v) => {
+                self.ensure_power_draft();
+                self.power_draft.boost_dc = v;
+                self.power_dirty = true;
+                self.invalidate();
+            }
+            Hit::ApplyPower => {
+                self.power_draft = self.power_draft.clone().clamped();
+                self.power_dirty = false;
+                self.power_ignore_until = Some(Instant::now() + Duration::from_millis(2000));
+                self.send(Command::ApplyPower(self.power_draft.clone()));
+            }
+            Hit::ResetPower => {
+                self.power_draft = self.snap.power.clone();
+                self.power_dirty = false;
+                self.power_ignore_until = Some(Instant::now() + Duration::from_millis(800));
+                self.toast("已还原为最后一次下发的调校值", LogLevel::Info);
+                self.invalidate();
+            }
+            Hit::WinMin => unsafe {
+                let _ = ShowWindow(self.hwnd, SW_MINIMIZE);
+            },
+            Hit::WinMax => unsafe {
+                if IsZoomed(self.hwnd).as_bool() {
+                    let _ = ShowWindow(self.hwnd, SW_RESTORE);
+                } else {
+                    let _ = ShowWindow(self.hwnd, SW_MAXIMIZE);
+                }
+            },
+            Hit::WinClose => {
+                self.close_requested = true;
+                unsafe {
+                    let _ = PostMessageW(Some(self.hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+                }
+            }
+        }
+    }
+
+    fn ensure_power_draft(&mut self) {
+        if !self.power_dirty {
+            self.power_draft = self.snap.power.clone();
+            self.power_dirty = true;
+        }
+    }
+
+    fn update_drag(&mut self, x: f32) {
+        let Some(id) = self.drag else { return };
+        let (l, r) = self.drag_range;
+        let span = (r - l).max(1.0);
+        let t = ((x - l) / span).clamp(0.0, 1.0);
+        match id {
+            SliderId::ManualCpu => {
+                self.manual_draft[0] =
+                    (MIN_USER_FAN as f32 + t * (100 - MIN_USER_FAN) as f32).round() as u8;
+                self.manual_dirty = true;
+            }
+            SliderId::ManualGpu => {
+                self.manual_draft[1] =
+                    (MIN_USER_FAN as f32 + t * (100 - MIN_USER_FAN) as f32).round() as u8;
+                self.manual_dirty = true;
+            }
+            SliderId::Curve(i) => {
+                if i < self.curve_draft.len() {
+                    self.curve_draft[i] =
+                        (MIN_USER_FAN as f32 + t * (100 - MIN_USER_FAN) as f32).round() as u8;
+                    self.curve_name = "自定义".into();
+                }
+            }
+            SliderId::EppAc => {
+                self.ensure_power_draft();
+                self.power_draft.epp_ac = (t * 100.0).round() as u32;
+            }
+            SliderId::EppDc => {
+                self.ensure_power_draft();
+                self.power_draft.epp_dc = (t * 100.0).round() as u32;
+            }
+            SliderId::MaxAc => {
+                self.ensure_power_draft();
+                self.power_draft.max_ac = (25.0 + t * 75.0).round() as u32;
+            }
+            SliderId::MaxDc => {
+                self.ensure_power_draft();
+                self.power_draft.max_dc = (25.0 + t * 75.0).round() as u32;
+            }
+        }
+        self.invalidate();
+    }
+
+    fn end_drag(&mut self) {
+        if let Some(id) = self.drag.take() {
+            unsafe {
+                let _ = ReleaseCapture();
+            }
+            if let SliderId::Curve(_) = id {
+                let duties = self.curve_draft.clone();
+                let name = self.curve_name.clone();
+                self.send(Command::SetCurve { duties, name });
+            }
+            self.invalidate();
+        }
+    }
+
+    fn on_wheel(&mut self, delta: i16) {
+        if self.page == Page::Diagnostics {
+            if delta < 0 {
+                self.log_scroll = (self.log_scroll + 1).min(self.logs.len().saturating_sub(1));
+            } else if delta > 0 {
+                self.log_scroll = self.log_scroll.saturating_sub(1);
+            }
+            self.invalidate();
+        }
+    }
+
+    // ---------- message handling ----------
+
+    fn handle_message(&mut self, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESULT> {
+        match msg {
+            WM_NCCALCSIZE => {
+                if wparam.0 != 0 {
+                    Some(LRESULT(0))
+                } else {
+                    None
+                }
+            }
+            WM_NCHITTEST => Some(self.hit_test(lparam)),
+            WM_GETMINMAXINFO => {
+                unsafe {
+                    let mmi = &mut *(lparam.0 as *mut MINMAXINFO);
+                    let monitor = MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTONEAREST);
+                    let mut mi = MONITORINFO {
+                        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                        ..Default::default()
+                    };
+                    if GetMonitorInfoW(monitor, &mut mi).as_bool() {
+                        mmi.ptMaxPosition.x = mi.rcWork.left - mi.rcMonitor.left;
+                        mmi.ptMaxPosition.y = mi.rcWork.top - mi.rcMonitor.top;
+                        mmi.ptMaxSize.x = mi.rcWork.right - mi.rcWork.left;
+                        mmi.ptMaxSize.y = mi.rcWork.bottom - mi.rcWork.top;
+                    }
+                    let work_w = (mi.rcWork.right - mi.rcWork.left).max(1);
+                    let work_h = (mi.rcWork.bottom - mi.rcWork.top).max(1);
+                    // On 125%/150% panels the physical minimum grows with DPI.
+                    // Clamp it to the usable desktop so high-DPI laptops remain resizable.
+                    mmi.ptMinTrackSize.x = ((1120.0 * self.scale).round() as i32).min(work_w);
+                    mmi.ptMinTrackSize.y = ((720.0 * self.scale).round() as i32).min(work_h);
+                }
+                Some(LRESULT(0))
+            }
+            WM_SIZE => {
+                let px_w = (lparam.0 & 0xFFFF) as i32;
+                let px_h = ((lparam.0 >> 16) & 0xFFFF) as i32;
+                if px_w > 0 && px_h > 0 {
+                    // Win32 reports physical client pixels. Layout is authored in
+                    // logical DIPs, while Canvas maps it onto a native-res bitmap.
+                    self.canvas_w = ((px_w as f32) / self.scale).round().max(1.0) as i32;
+                    self.canvas_h = ((px_h as f32) / self.scale).round().max(1.0) as i32;
+                }
+                self.invalidate();
+                Some(LRESULT(0))
+            }
+            WM_DPICHANGED => {
+                let dpi = (wparam.0 & 0xFFFF) as u32;
+                if dpi > 0 {
+                    self.scale = (dpi as f32 / 96.0).clamp(0.5, 4.0);
+                }
+                unsafe {
+                    let suggested = &*(lparam.0 as *const RECT);
+                    let _ = SetWindowPos(
+                        self.hwnd,
+                        None,
+                        suggested.left,
+                        suggested.top,
+                        suggested.right - suggested.left,
+                        suggested.bottom - suggested.top,
+                        SWP_NOZORDER | SWP_NOACTIVATE,
+                    );
+                }
+                self.invalidate();
+                Some(LRESULT(0))
+            }
+            WM_GETICON => None,
+            WM_ERASEBKGND => Some(LRESULT(1)),
+            WM_PAINT => {
+                unsafe {
+                    let mut ps = PAINTSTRUCT::default();
+                    let hdc = BeginPaint(self.hwnd, &mut ps);
+                    let w = self.canvas_w.max(1);
+                    let h = self.canvas_h.max(1);
+                    if let Some(mut canvas) = Canvas::new_scaled(w, h, self.scale) {
+                        self.render(&mut canvas);
+                        canvas.present(hdc);
+                    }
+                    let _ = EndPaint(self.hwnd, &ps);
+                }
+                Some(LRESULT(0))
+            }
+            WM_TIMER => {
+                self.process_worker();
+                self.timer_tick();
+                Some(LRESULT(0))
+            }
+            WM_MOUSEMOVE => {
+                let x = (lparam.0 & 0xFFFF) as i16 as f32 / self.scale;
+                let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32 / self.scale;
+                if self.drag.is_some() {
+                    self.update_drag(x);
+                } else {
+                    let h = self.hit_at(x, y).map(|r| r.hit);
+                    if h != self.hover {
+                        self.hover = h;
+                        self.invalidate();
+                    }
+                }
+                Some(LRESULT(0))
+            }
+            WM_LBUTTONDOWN => {
+                let x = (lparam.0 & 0xFFFF) as i16 as f32 / self.scale;
+                let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32 / self.scale;
+                self.on_click(x, y);
+                Some(LRESULT(0))
+            }
+            WM_LBUTTONUP => {
+                self.end_drag();
+                Some(LRESULT(0))
+            }
+            WM_MOUSEWHEEL => {
+                let delta = ((wparam.0 >> 16) & 0xFFFF) as i16;
+                self.on_wheel(delta);
+                Some(LRESULT(0))
+            }
+            WM_KEYDOWN => {
+                match wparam.0 as u32 {
+                    0x74 => {
+                        self.send(Command::Refresh);
+                    }
+                    0x31 => self.page = Page::Dashboard,
+                    0x32 => self.page = Page::Cooling,
+                    0x33 => self.page = Page::Scenarios,
+                    0x34 => self.page = Page::Tuning,
+                    0x35 => self.page = Page::Diagnostics,
+                    0x1B => {
+                        self.drag = None;
+                        self.hover = None;
+                    }
+                    _ => {}
+                }
+                self.invalidate();
+                Some(LRESULT(0))
+            }
+            WM_CLOSE => {
+                unsafe {
+                    let _ = DestroyWindow(self.hwnd);
+                }
+                Some(LRESULT(0))
+            }
+            WM_DESTROY => {
+                unsafe {
+                    let _ = KillTimer(Some(self.hwnd), 1);
+                    PostQuitMessage(0);
+                }
+                Some(LRESULT(0))
+            }
+            _ => None,
+        }
+    }
+
+    fn hit_test(&self, lparam: LPARAM) -> LRESULT {
+        unsafe {
+            let mut rc = RECT::default();
+            if GetWindowRect(self.hwnd, &mut rc).is_err() {
+                return LRESULT(1);
+            }
+            let sx = (lparam.0 & 0xFFFF) as i16 as i32;
+            let sy = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+            if !IsZoomed(self.hwnd).as_bool() {
+                let border = ((7.0 * self.scale).round() as i32).max(4);
+                let left = sx < rc.left + border;
+                let right = sx >= rc.right - border;
+                let top = sy < rc.top + border;
+                let bottom = sy >= rc.bottom - border;
+                if top && left {
+                    return LRESULT(13);
+                }
+                if top && right {
+                    return LRESULT(14);
+                }
+                if bottom && left {
+                    return LRESULT(16);
+                }
+                if bottom && right {
+                    return LRESULT(17);
+                }
+                if left {
+                    return LRESULT(10);
+                }
+                if right {
+                    return LRESULT(11);
+                }
+                if top {
+                    return LRESULT(12);
+                }
+                if bottom {
+                    return LRESULT(15);
+                }
+            }
+            let cx = sx - rc.left;
+            let cy = sy - rc.top;
+            let title_h = (58.0 * self.scale).round() as i32;
+            let left_reserved = (250.0 * self.scale).round() as i32;
+            let right_reserved = (150.0 * self.scale).round() as i32;
+            if cy < title_h
+                && cx > left_reserved
+                && cx < rc.right - rc.left - right_reserved
+                && self.drag.is_none()
+            {
+                return LRESULT(2);
+            }
+            LRESULT(1)
+        }
+    }
+
+    fn timer_tick(&mut self) {
+        let elapsed = self.started.elapsed();
+        if !self.action_sent {
+            if let Some(action) = self.args.demo_action.clone() {
+                if self.synced_once && elapsed >= Duration::from_millis(320) {
+                    self.action_sent = true;
+                    let cmds = demo_commands(&action);
+                    for cmd in cmds {
+                        self.send(cmd);
+                    }
+                }
+            } else {
+                self.action_sent = true;
+            }
+        }
+        if let Some(limit) = self.args.exit_after_ms {
+            if elapsed >= Duration::from_millis(limit) && !self.screenshot_done {
+                if let Some(path) = self.args.screenshot.clone() {
+                    self.take_screenshot(&path);
+                    self.screenshot_done = true;
+                    unsafe {
+                        PostQuitMessage(0);
+                    }
+                } else {
+                    unsafe {
+                        let _ = PostMessageW(Some(self.hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+                    }
+                }
+            }
+        }
+    }
+
+    fn take_screenshot(&mut self, path: &PathBuf) {
+        let w = self.canvas_w.max(1);
+        let h = self.canvas_h.max(1);
+        // Render through an independent canvas so this can run outside WM_PAINT.
+        if let Some(mut canvas) = Canvas::new_scaled(w, h, self.scale) {
+            self.render(&mut canvas);
+            if let Err(e) = canvas.save_png(path) {
+                eprintln!("galedeck screenshot error: {e}");
+            } else {
+                eprintln!("galedeck screenshot saved: {}", path.display());
+            }
+        } else {
+            eprintln!("galedeck screenshot error: cannot create canvas {w}x{h}");
+        }
+    }
+}
+
+#[allow(dead_code)]
+fn drag_of(hit: Hit) -> Option<SliderId> {
+    if let Hit::Slider(id) = hit {
+        Some(id)
+    } else {
+        None
+    }
+}
+
+fn curve_name_for(curve: &[u8]) -> String {
+    if curve == CURVE_QUIET {
+        "安静".into()
+    } else if curve == CURVE_BALANCED {
+        "均衡".into()
+    } else if curve == CURVE_PERFORMANCE {
+        "强劲".into()
+    } else {
+        "自定义".into()
+    }
+}
+
+fn history_from_snapshot(s: &Snapshot) -> HistoryPoint {
+    let cpu_temp = s
+        .caps
+        .sensors
+        .iter()
+        .find(|x| x.label.to_ascii_lowercase().contains("cpu") || x.label.contains("处理器"))
+        .and_then(|info| s.thermal.sensor(info.id))
+        .or_else(|| s.thermal.sensors.iter().find_map(|x| x.celsius));
+    let gpu_temp = s
+        .caps
+        .sensors
+        .iter()
+        .find(|x| {
+            let l = x.label.to_ascii_lowercase();
+            l.contains("gpu") || l.contains("graphics") || x.label.contains("显卡")
+        })
+        .and_then(|info| s.thermal.sensor(info.id))
+        .or_else(|| s.system.gpu.as_ref().and_then(|g| g.temp_c));
+    HistoryPoint {
+        t_ms: s.uptime_ms,
+        wall_ms: s.wall_ms,
+        sample_time: clock_from_ms(s.wall_ms),
+        cpu_temp,
+        gpu_temp,
+        fan_rpms: s.thermal.fans.iter().filter_map(|f| f.rpm).collect(),
+        target_duties: s.targets.iter().map(|t| t.percent).collect(),
+        cpu_usage: s.system.cpu_usage_pct,
+        gpu_util: s.system.gpu.as_ref().and_then(|g| g.util_pct),
+        gpu_power: s.system.gpu.as_ref().and_then(|g| g.power_w),
+        on_ac: s.system.on_ac,
+        battery_pct: s.system.battery_pct,
+        profile_id: s.thermal.profile_id,
+    }
+}
+
+fn placeholder_snapshot() -> Snapshot {
+    let mut backend = MockBackend::new();
+    let caps = backend.probe().unwrap_or(DeviceCapabilities {
+        vendor: "Dell".into(),
+        model: "Dell G Series".into(),
+        bios: "1.0.0".into(),
+        backend: "mock".into(),
+        admin: false,
+        thermal_api: false,
+        power_api: false,
+        fans: vec![],
+        sensors: vec![],
+        profiles: vec![],
+        balanced_profile: BALANCED_PROFILE,
+        gmode_profile: Some(G_MODE_PROFILE),
+        power_read_error: None,
+        notes: vec![],
+    });
+    let thermal = ThermalReading {
+        profile_id: caps.balanced_profile,
+        fans: vec![],
+        sensors: vec![],
+    };
+    let power = PowerSettings::default();
+    Snapshot {
+        seq: 0,
+        wall_ms: unix_ms(),
+        uptime_ms: 0,
+        caps,
+        thermal,
+        system: SystemSample::default(),
+        power: power.clone(),
+        active_scenario: None,
+        fan_mode: FanMode::Firmware,
+        targets: vec![],
+        owned: false,
+        telemetry_ok: false,
+        error: None,
+        latency_ms: 0,
+        auto_enabled: false,
+        auto_game: true,
+        auto_battery: true,
+        power_link: true,
+        curve: CURVE_BALANCED.to_vec(),
+        manual: vec![58, 58],
+        telemetry_log: false,
+        rollback_available: false,
+        notice: None,
+    }
+}
+
+fn demo_commands(action: &str) -> Vec<Command> {
+    match action.trim().to_ascii_lowercase().as_str() {
+        "gmode" | "g-mode" | "g" => vec![Command::SetScenario(ScenarioId::GMode)],
+        "balanced" | "profile" | "home" => vec![Command::SetScenario(ScenarioId::Balanced)],
+        "quiet" => vec![Command::SetScenario(ScenarioId::Quiet)],
+        "saver" => vec![Command::SetScenario(ScenarioId::Saver)],
+        "curve" => vec![
+            Command::SetCurve {
+                duties: CURVE_BALANCED.to_vec(),
+                name: "均衡".into(),
+            },
+            Command::SetFanMode(FanMode::Curve),
+        ],
+        "manual" => vec![Command::SetManualFans { cpu: 66, gpu: 58 }],
+        "auto" => vec![Command::SetAuto {
+            enabled: true,
+            game: true,
+            battery: true,
+        }],
+        "telemetry" => vec![Command::SetTelemetry(true)],
+        "powerlink" => vec![Command::SetPowerLink(true)],
+        "powertune" => vec![Command::ApplyPower(PowerSettings {
+            boost_ac: 5,
+            boost_dc: 2,
+            epp_ac: 12,
+            epp_dc: 70,
+            max_ac: 100,
+            max_dc: 75,
+        })],
+        "powertunedc" => vec![Command::ApplyPower(PowerSettings {
+            boost_ac: 4,
+            boost_dc: 5,
+            epp_ac: 8,
+            epp_dc: 15,
+            max_ac: 100,
+            max_dc: 100,
+        })],
+        _ => vec![],
+    }
+}
+
+unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if msg == WM_NCCREATE {
+        let cs = &*(lparam.0 as *const CREATESTRUCTW);
+        let app = cs.lpCreateParams as *mut App;
+        if app.is_null() {
+            return LRESULT(0);
+        }
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, app as isize);
+        (*app).hwnd = hwnd;
+        return LRESULT(1);
+    }
+    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut App;
+    if ptr.is_null() {
+        return DefWindowProcW(hwnd, msg, wparam, lparam);
+    }
+    let app = &mut *ptr;
+    if let Some(res) = app.handle_message(msg, wparam, lparam) {
+        res
+    } else {
+        DefWindowProcW(hwnd, msg, wparam, lparam)
+    }
+}
+
+pub fn run(args: GuiArgs) -> Result<(), String> {
+    let simulate = args.simulate;
+    // Opt into per-monitor DPI awareness *before* creating any window or
+    // querying desktop metrics. The manifest can only express system awareness;
+    // the runtime opt-in also handles moving between mixed-DPI displays.
+    unsafe {
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    }
+    let backend: Box<dyn Backend> = if simulate {
+        Box::new(MockBackend::new())
+    } else {
+        Box::new(RealBackend::new()?)
+    };
+    let paths = if let Some(dir) = &args.data_dir {
+        AppPaths::from_base(dir.clone())
+    } else if simulate {
+        AppPaths::from_base(
+            std::env::temp_dir().join(format!("galedeck-gui-{}", std::process::id())),
+        )
+    } else {
+        AppPaths::default_dir()
+    };
+    let worker = spawn_worker(backend, paths.clone());
+    unsafe {
+        let hinstance = GetModuleHandleW(None).map_err(|e| format!("GetModuleHandleW: {e}"))?;
+        let class_name: Vec<u16> = "GaleDeckNativeWindow"
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let mut wc: WNDCLASSEXW = std::mem::zeroed();
+        wc.cbSize = std::mem::size_of::<WNDCLASSEXW>() as u32;
+        wc.style = CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS;
+        wc.lpfnWndProc = Some(wndproc);
+        wc.hInstance = hinstance.into();
+        wc.hCursor = LoadCursorW(None, IDC_ARROW).unwrap_or_default();
+        wc.hbrBackground = HBRUSH(std::ptr::null_mut());
+        wc.lpszClassName = PCWSTR(class_name.as_ptr());
+        if RegisterClassExW(&wc) == 0 {
+            let err = GetLastError();
+            if err != windows::Win32::Foundation::ERROR_CLASS_ALREADY_EXISTS {
+                return Err(format!("RegisterClassExW failed: {err:?}"));
+            }
+        }
+        // Work in physical pixels for sizing, but start from logical DIPs.
+        // At 125% a 1440-DIP window gets a 1800-pixel backing surface, which is
+        // then rendered directly at native resolution instead of being stretched.
+        let dpi_scale = (GetDpiForSystem().max(96) as f32 / 96.0).clamp(0.75, 4.0);
+        let sw = GetSystemMetrics(SM_CXSCREEN).max(1);
+        let sh = GetSystemMetrics(SM_CYSCREEN).max(1);
+        let mut work = RECT {
+            left: 0,
+            top: 0,
+            right: sw,
+            bottom: sh,
+        };
+        let primary = MonitorFromWindow(HWND::default(), MONITOR_DEFAULTTOPRIMARY);
+        let mut mi = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if GetMonitorInfoW(primary, &mut mi).as_bool() {
+            work = mi.rcWork;
+        }
+        let work_w = (work.right - work.left).max(1);
+        let work_h = (work.bottom - work.top).max(1);
+        let margin_w = (24.0 * dpi_scale).round() as i32;
+        let margin_h = (48.0 * dpi_scale).round() as i32;
+        let max_w = (work_w - margin_w).max((work_w * 9) / 10).max(1);
+        let max_h = (work_h - margin_h).max((work_h * 9) / 10).max(1);
+        let ww = ((args.width.max(1120) as f32 * dpi_scale).round() as i32).min(max_w);
+        let wh = ((args.height.max(720) as f32 * dpi_scale).round() as i32).min(max_h);
+        let work_cx = work.left + work_w / 2;
+        let work_cy = work.top + work_h / 2;
+        let x = work_cx - ww / 2;
+        let y = work_cy - wh / 2;
+        let title: Vec<u16> = "GaleDeck · 游匣性能中枢"
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let mut app = App::new(HWND::default(), worker, paths, args.clone());
+        app.scale = dpi_scale;
+        let raw = Box::into_raw(Box::new(app));
+        let hwnd = match CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            PCWSTR(class_name.as_ptr()),
+            PCWSTR(title.as_ptr()),
+            WS_POPUP
+                | WS_THICKFRAME
+                | WS_MINIMIZEBOX
+                | WS_MAXIMIZEBOX
+                | WS_SYSMENU
+                | WS_CLIPCHILDREN,
+            x,
+            y,
+            ww,
+            wh,
+            None,
+            None,
+            Some(hinstance.into()),
+            Some(raw as *const c_void),
+        ) {
+            Ok(h) => h,
+            Err(e) => {
+                let _ = Box::from_raw(raw);
+                return Err(format!("CreateWindowExW failed: {e}"));
+            }
+        };
+        let mut app = Box::from_raw(raw);
+        app.hwnd = hwnd;
+        let _ = ShowWindow(hwnd, SW_SHOW);
+        let _ = UpdateWindow(hwnd);
+        let _ = SetTimer(Some(hwnd), 1, 40, None);
+        let mut msg = MSG::default();
+        loop {
+            let ret = GetMessageW(&mut msg, None, 0, 0);
+            if ret.0 <= 0 {
+                break;
+            }
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        drop(app);
+    }
+    Ok(())
+}
