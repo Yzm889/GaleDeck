@@ -13,34 +13,37 @@ use std::path::PathBuf;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-const SCRIPT_NAME: &str = "awcc_bridge.ps1";
+/// Embedded at compile time: the release executable is self-contained and does
+/// not need a loose script next to it or a writable temporary directory.
+const EMBEDDED_SCRIPT: &str = include_str!("awcc_bridge.ps1");
 
-/// The bridge script is shipped next to the executable. During `cargo run` or
-/// `cargo test` it is also found in the source tree. Keeping it as a read-only
-/// resource avoids extracting executable code into a shared temp directory.
-fn locate_script() -> Result<PathBuf, String> {
-    let mut candidates = Vec::new();
-    if let Some(explicit) = std::env::var_os("GALEDECK_AWCC_SCRIPT") {
-        candidates.push(PathBuf::from(explicit));
+/// PowerShell's `-EncodedCommand` reads UTF-16LE bytes encoded as standard
+/// base64. Keeping the script on the command line avoids writing code to disk.
+fn encode_powershell(command: &str) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut utf16 = Vec::with_capacity(command.len() * 2);
+    for unit in command.encode_utf16() {
+        utf16.extend_from_slice(&unit.to_le_bytes());
     }
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            candidates.push(dir.join(SCRIPT_NAME));
-            candidates.push(dir.join("backend").join(SCRIPT_NAME));
-            if let Some(workspace) = dir.parent().and_then(|p| p.parent()) {
-                candidates.push(workspace.join("src").join("backend").join(SCRIPT_NAME));
-            }
-        }
+    let mut out = String::with_capacity(utf16.len().div_ceil(3) * 4);
+    for chunk in utf16.chunks(3) {
+        let a = chunk[0];
+        let b = *chunk.get(1).unwrap_or(&0);
+        let c = *chunk.get(2).unwrap_or(&0);
+        out.push(TABLE[(a >> 2) as usize] as char);
+        out.push(TABLE[(((a & 0x03) << 4) | (b >> 4)) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[(((b & 0x0F) << 2) | (c >> 6)) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[(c & 0x3F) as usize] as char
+        } else {
+            '='
+        });
     }
-    if let Ok(cwd) = std::env::current_dir() {
-        candidates.push(cwd.join("src").join("backend").join(SCRIPT_NAME));
-    }
-    if let Some(found) = candidates.iter().find(|p| p.is_file()) {
-        return Ok(found.clone());
-    }
-    Err(format!(
-        "未找到 AWCC 桥接脚本 {SCRIPT_NAME}；请将它与 galedeck.exe 放在同一目录"
-    ))
+    out
 }
 
 pub struct AwccBridge {
@@ -52,19 +55,29 @@ pub struct AwccBridge {
 
 impl AwccBridge {
     pub fn connect() -> Result<Self, String> {
-        let script = locate_script()?;
         let shell = std::env::var_os("GALEDECK_POWERSHELL")
             .unwrap_or_else(|| OsString::from("powershell.exe"));
-        let mut child = Command::new(shell)
-            .args([
-                "-NoLogo",
-                "-NoProfile",
-                "-NonInteractive",
-                "-ExecutionPolicy",
-                "Bypass",
-                "-File",
-            ])
-            .arg(&script)
+        let mut command = Command::new(shell);
+        command.args([
+            "-NoLogo",
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+        ]);
+        if let Some(explicit) = std::env::var_os("GALEDECK_AWCC_SCRIPT") {
+            // Test hook for protocol fakes; production uses the embedded text.
+            let script = PathBuf::from(explicit);
+            if !script.is_file() {
+                return Err(format!("AWCC 桥接脚本不存在：{}", script.display()));
+            }
+            command.arg("-File").arg(script);
+        } else {
+            command
+                .arg("-EncodedCommand")
+                .arg(encode_powershell(EMBEDDED_SCRIPT));
+        }
+        let mut child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -130,5 +143,23 @@ impl Drop for AwccBridge {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn embedded_script_uses_power_shell_utf16_base64() {
+        assert_eq!(encode_powershell("A"), "QQA=");
+        assert_eq!(encode_powershell("AB"), "QQBCAA==");
+        assert!(!EMBEDDED_SCRIPT.is_empty());
+        assert!(EMBEDDED_SCRIPT.contains("AWCCWmiMethodFunction"));
+        let encoded = encode_powershell(EMBEDDED_SCRIPT);
+        assert!(encoded.len() > 4096 && encoded.len() % 4 == 0);
+        assert!(encoded
+            .bytes()
+            .all(|b| { b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=') }));
     }
 }

@@ -1,6 +1,6 @@
 # GaleDeck · 游匣性能中枢
 
-面向 **戴尔游匣 G 系列** 笔记本的开源原生性能控制软件。把 Alienware Command Center（AWCC）的固件热策略、双风扇直驱与 Windows 处理器电源策略放进同一个低开销界面，并补上六点温控曲线、自动场景、基线回滚、遥测导出与命令行能力。**v0.2.0** 重点重做了 G 极速、高清界面与启动体验。
+面向 **戴尔游匣 G 系列** 笔记本的开源原生性能控制软件。把 Alienware Command Center（AWCC）的固件热策略、双风扇直驱与 Windows 处理器电源策略放进同一个低开销界面，并补上六点温控曲线、自动场景、基线回滚、遥测导出与命令行能力。**v0.2.1** 将固件桥接脚本内嵌进 EXE，成为可单独下载运行的单文件版本；**v0.2.0** 重点重做了 G 极速、高清界面与启动体验。
 
 > 原生 Rust + Win32 + GDI+，主程序约 **0.76 MB**。无 Electron、WebView2、.NET 桌面运行时、内核驱动或 GaleDeck 后台服务。
 
@@ -60,13 +60,13 @@
 
 ## 快速开始
 
-1. 解压 `GaleDeck-v0.2.0-win64.zip`，把整个目录放在普通可写位置。
-2. **直接双击 `galedeck.exe`**。程序会请求管理员权限（固件 ACPI 写入需要），确认后只出现 GaleDeck 原生界面；没有 `.cmd`、没有常驻黑色控制台。若需要先看界面，可在“运行”窗口执行 `galedeck.exe --simulate`。
-3. 保持 `awcc_bridge.ps1` 与 `galedeck.exe` 同目录。真实热控制使用系统自带 Windows PowerShell 5.1 的 `System.Management`；无需 PowerShell 7 或安装模块。
-4. 首次建议先看「诊断与日志」或运行 `galedeck-cli.exe doctor` 逐项自检，再用均衡 / 静音验证，之后试 G 极速或曲线。不要同时运行 AWCC 的风扇/性能调优模块。
-5. 结束后在「场景中心」点恢复；命令行是 `galedeck-cli.exe rollback`。
+1. 下载独立版 `GaleDeck.exe`（v0.2.1），放在任意普通可写目录即可；无需解压，也无需附带其他文件。
+2. **直接双击 `GaleDeck.exe`**。程序会请求管理员权限（固件 ACPI 写入需要），确认后只出现 GaleDeck 原生界面；没有 `.cmd`、没有常驻黑色控制台。若需要先看界面，可在“运行”窗口执行 `GaleDeck.exe --simulate`。
+3. v0.2.1 的桥接脚本在编译时内嵌到 EXE，由系统自带 Windows PowerShell 5.1 的 `System.Management` 以内存命令加载，不写临时脚本。无需把 `awcc_bridge.ps1` 放在旁边，也无需 PowerShell 7 或额外模块。
+4. 首次建议先在「诊断与日志」查看自检结果，再用均衡 / 静音验证，之后试 G 极速或曲线。不要同时运行 AWCC 的风扇/性能调优模块。
+5. 结束后在「场景中心」点恢复。需要终端自动化或 CSV 命令导出时，可下载带 `galedeck-cli.exe` 的完整 ZIP 发行包。
 
-发行目录还提供 `galedeck-cli.exe`：与 GUI 同一 Rust 核心的独立控制台客户端，供终端、脚本和自检使用。主程序 `galedeck.exe` 是纯图形程序，不向终端打印 CLI 输出。
+完整 ZIP 发行包还提供 `galedeck-cli.exe`：与 GUI 同一 Rust 核心的独立控制台客户端，供终端、脚本和自检使用。单独发布的 `GaleDeck.exe` 是纯图形程序，不向终端打印 CLI 输出；它不依赖同目录的桥脚本或 CLI 文件。
 
 ## 真实硬件验收
 
@@ -158,12 +158,12 @@ Copy-Item target\release\galedeck.exe dist\GaleDeck\galedeck-cli.exe -Force
 
 # 3) 再构建默认 GUI，使 target\release\galedeck.exe 是发行主程序
 cargo build --release
-Copy-Item src\backend\awcc_bridge.ps1 dist\GaleDeck\awcc_bridge.ps1 -Force
+Copy-Item target\release\galedeck.exe dist\GaleDeck\GaleDeck.exe -Force
 ```
 
-两种构建共用目标文件名，所以每次构建后立即复制成对应发行名。程序从 EXE 同目录或开发时 `src/backend/` 查找桥脚本，也可用 `GALEDECK_AWCC_SCRIPT` 显式指定。发行包应包含 GUI、CLI、桥脚本、许可证、README、截图与技术文档。
+两种构建共用目标文件名，所以每次构建后立即复制成对应发行名。`src/backend/awcc_bridge.ps1` 通过 `include_str!` 编译进 EXE，运行时以 PowerShell `-EncodedCommand` 传给隐藏子进程，不依赖外部脚本；`GALEDECK_AWCC_SCRIPT` 仅保留为测试协议伪实现的显式覆盖入口。单文件 GUI 发行不必携带脚本，完整 ZIP 继续包含 GUI、CLI、脚本源副本、许可证、README、截图与技术文档。
 
-已执行验证：Release **9 项单元/集成测试全部通过**。覆盖场景切换/基线回滚、手动风扇、六点曲线插值与边界、92°C 失效安全、配置往返、电源范围钳制、批量命令有序与 CSV 导出，以及新增的 `g_extreme_reapplies_full_fans_and_recovers_drift`（Extreme 持续重写双100%、外部改走热策略后夺回 Custom、切均衡停止直驱）。模拟 CLI 与模拟五页原生 DPI 截图通过；真实主机 GUI 与 CLI 自检真实 WMI 端到端通过。
+已执行验证：Release **10 项单元/集成测试全部通过**。覆盖场景切换/基线回滚、手动风扇、六点曲线插值与边界、92°C 失效安全、配置往返、电源范围钳制、批量命令有序与 CSV 导出、`g_extreme_reapplies_full_fans_and_recovers_drift`（Extreme 持续重写双100%、外部改走热策略后夺回 Custom、切均衡停止直驱），以及新增的内嵌 PowerShell 命令编码测试。v0.2.1 单文件 EXE 已复制到不含脚本的隔离目录，在真实 G15 5520 上独立读取遥测并进入 G 狂暴：两路目标 100%，实测约 4,819 / 4,784 RPM。
 
 ## 架构
 

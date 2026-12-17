@@ -15,9 +15,9 @@ AWCCWmiMethodFunction.InstanceName="ACPI\PNP0C14\AWCC_0"
 因此 GaleDeck 采用混合边界：
 
 - **Rust 原生**：UI、状态机、Windows Power API、性能计数器、nvidia-smi、文件与遥测。
-- **随 GUI 存活的隐藏子进程 `powershell.exe -NoProfile -NonInteractive`**：以 `CREATE_NO_WINDOW` 启动，只加载系统自带的 `System.Management`，保持一个 WMI 实例，按行转发三个白名单方法。无网络、无文件写入、无动态代码执行。它是后台桥接进程，不是用户看到的控制台窗口；程序退出时由 Rust `Drop` 回收。
+- **随 GUI 存活的隐藏子进程 `powershell.exe -NoProfile -NonInteractive`**：以 `CREATE_NO_WINDOW` 启动，只加载系统自带的 `System.Management`，保持一个 WMI 实例，按行转发三个白名单方法。无网络、无独立脚本文件。它是后台桥接进程，不是用户看到的控制台窗口；程序退出时由 Rust `Drop` 回收。
 
-`awcc_bridge.ps1` 作为只读资源随 EXE 发布，不在共享临时目录落地代码。查找顺序：`GALEDECK_AWCC_SCRIPT` → EXE 同目录 → `backend/` 子目录 → 开发时上两级项目的 `src/backend/` → 当前工作目录的 `src/backend/`。
+v0.2.1 起，`awcc_bridge.ps1` 在编译时通过 `include_str!` 内嵌到可执行文件，运行时编码为 PowerShell `-EncodedCommand` 所需的 UTF-16LE Base64 参数直接传给隐藏子进程，不在共享临时目录或其他位置落地脚本。独立 `GaleDeck.exe` 无需附带脚本文件。`GALEDECK_AWCC_SCRIPT` 仅作为显式测试覆盖入口；生产路径不使用它。
 
 ## 2. 行协议
 
