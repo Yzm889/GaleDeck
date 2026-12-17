@@ -48,7 +48,65 @@ impl App {
             Page::Tuning => tuning::render(self, c, area),
             Page::Diagnostics => diagnostics::render(self, c, area),
         }
+        self.draw_window_controls(c);
         self.draw_toast(c);
+    }
+
+    /// Native-looking caption buttons for the custom frameless window. Their
+    /// hit regions are rebuilt with the pixels so DPI and resize stay aligned.
+    fn draw_window_controls(&mut self, c: &mut Canvas) {
+        let maximized =
+            unsafe { windows::Win32::UI::WindowsAndMessaging::IsZoomed(self.hwnd).as_bool() };
+        let (bw, bh, gap, top) = (40.0_f32, 32.0_f32, 8.0_f32, 10.0_f32);
+        let start = self.canvas_w as f32 - (bw * 3.0 + gap * 2.0) - 14.0;
+        let controls = [
+            (Hit::WinMin, "最小化"),
+            (Hit::WinMax, if maximized { "还原" } else { "最大化" }),
+            (Hit::WinClose, "关闭"),
+        ];
+        for (index, (hit, _label)) in controls.iter().enumerate() {
+            let x = start + index as f32 * (bw + gap);
+            let hovered = self.hover == Some(*hit);
+            let close = *hit == Hit::WinClose;
+            let (bg, border, fg) = if close && hovered {
+                (rgb(218, 62, 80), rgb(255, 130, 145), rgb(255, 255, 255))
+            } else if close {
+                (rgb(23, 29, 41), rgb(55, 64, 83), TEXT_2)
+            } else if hovered {
+                (rgb(34, 50, 70), rgb(72, 94, 121), TEXT)
+            } else {
+                (rgb(18, 27, 40), rgb(44, 59, 80), TEXT_2)
+            };
+            c.fill_round(x, top, bw, bh, 9.0, bg);
+            c.stroke_round(x + 0.5, top + 0.5, bw - 1.0, bh - 1.0, 9.0, border, 1.0);
+            let (cx, cy) = (x + bw / 2.0, top + bh / 2.0);
+            match *hit {
+                Hit::WinMin => {
+                    c.line(cx - 6.0, cy + 0.5, cx + 6.0, cy + 0.5, fg, 1.6);
+                }
+                Hit::WinMax if maximized => {
+                    // Restore: two overlapping window outlines.
+                    c.line(cx - 2.5, cy - 6.0, cx + 6.0, cy - 6.0, fg, 1.5);
+                    c.line(cx + 6.0, cy - 6.0, cx + 6.0, cy + 2.5, fg, 1.5);
+                    c.stroke_round(cx - 6.0, cy - 2.5, 8.5, 8.5, 1.5, fg, 1.5);
+                }
+                Hit::WinMax => {
+                    c.stroke_round(cx - 5.5, cy - 5.5, 11.0, 11.0, 1.5, fg, 1.55);
+                }
+                Hit::WinClose => {
+                    c.line(cx - 4.8, cy - 4.8, cx + 4.8, cy + 4.8, fg, 1.65);
+                    c.line(cx + 4.8, cy - 4.8, cx - 4.8, cy + 4.8, fg, 1.65);
+                }
+                _ => {}
+            }
+            self.regions.push(super::app::Region {
+                x,
+                y: top,
+                w: bw,
+                h: bh,
+                hit: *hit,
+            });
+        }
     }
 
     fn draw_sidebar(&mut self, c: &mut Canvas) {
