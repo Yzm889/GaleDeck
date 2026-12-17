@@ -259,6 +259,9 @@ pub struct FanInfo {
     pub label: String,
     /// Sensor id linked to this fan by GetFanSensors, if advertised by firmware.
     pub sensor_temp_id: Option<u32>,
+    /// Maximum RPM advertised by Thermal_Information(0x09), when available.
+    /// Feedback checks use this per-fan ceiling instead of a hard-coded RPM.
+    pub max_rpm: Option<u32>,
 }
 
 #[derive(Clone, Debug)]
@@ -443,6 +446,17 @@ pub struct Snapshot {
     pub manual: Vec<u8>,
     pub telemetry_log: bool,
     pub rollback_available: bool,
+    /// Persistent warning while G-mode's commanded full speed is not confirmed
+    /// by the firmware's RPM counters. Clears itself when both fans respond.
+    pub fan_alert: Option<String>,
+    /// True after the G-mode guard observed both fan RPMs respond to the
+    /// commanded full speed. Different from merely accepting a WMI write.
+    pub fan_verified: bool,
+    /// Scenario waiting for the automation dwell timer, if any.
+    pub auto_pending: Option<String>,
+    pub close_to_tray: bool,
+    pub game_processes: Vec<String>,
+    pub auto_delay_ms: u64,
     pub notice: Option<String>,
 }
 

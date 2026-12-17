@@ -185,6 +185,17 @@ impl WmiAwcc {
             .ok()
             .filter(|id| profiles.iter().any(|p| p.id == *id))
             .unwrap_or(BALANCED_PROFILE);
+        // Thermal_Information(0x09 | fan << 8) is the firmware's advertised
+        // per-fan RPM ceiling. Cache it with the probe: no extra WMI traffic
+        // on every telemetry tick. Unsupported or implausible values stay None.
+        let mut max_rpms = Vec::new();
+        for fan in self.fan_ids.clone() {
+            let max_rpm = self
+                .info(0x09 | (fan << 8))
+                .ok()
+                .filter(|v| (2_000..=12_000).contains(v));
+            max_rpms.push(max_rpm);
+        }
         let fans = self
             .fan_ids
             .iter()
@@ -201,6 +212,7 @@ impl WmiAwcc {
                     .iter()
                     .find(|(fid, _)| *fid == *id as u8)
                     .and_then(|(_, s)| s.first().copied()),
+                max_rpm: max_rpms.get(i).copied().flatten(),
             })
             .collect();
         let sensors = self

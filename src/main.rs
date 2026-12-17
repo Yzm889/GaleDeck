@@ -1,4 +1,8 @@
-#![cfg_attr(feature = "windows-gui", windows_subsystem = "windows")]
+// Release GUI has no console. Debug builds keep it attached for diagnostics.
+#![cfg_attr(
+    all(feature = "windows-gui", not(debug_assertions)),
+    windows_subsystem = "windows"
+)]
 //! GaleDeck entrypoint: native windowed GUI, or console control client with
 //! `--no-default-features`.
 
@@ -12,7 +16,7 @@ const HELP: &str = "\
 GaleDeck · 游匣性能中枢
 
 用法:
-  galedeck [gui] [--simulate] [--page home|cooling|scenarios|tuning|diagnostics]
+  galedeck [gui] [--simulate] [--page home|cooling|scenarios|tuning|diagnostics|rules]
                   [--width 1440 --height 900] [--data-dir DIR]
                   [--screenshot PNG --exit-after-ms MS --demo-action NAME --demo-history N]
   galedeck status [--json]                 查看设备、温度、风扇、场景与电源状态
@@ -385,6 +389,7 @@ impl Session {
                 Some(Event::Log(l)) => logs.push(l),
                 Some(Event::Fatal(e)) => return Err(e),
                 Some(Event::Barrier(_)) => {}
+                Some(Event::Stopped) => return Err("控制线程在首个快照前退出".into()),
                 None => {}
             }
         }
@@ -409,6 +414,7 @@ impl Session {
                 Some(Event::Fatal(e)) => return Err(e),
                 Some(Event::Barrier(id)) if barrier == Some(id) => return Ok(()),
                 Some(Event::Barrier(_)) => {}
+                Some(Event::Stopped) => return Err("控制线程已退出".into()),
                 None => {}
             }
         }

@@ -46,11 +46,13 @@ impl MockBackend {
                     id: 50,
                     label: "CPU 风扇".into(),
                     sensor_temp_id: Some(257),
+                    max_rpm: Some(4800),
                 },
                 FanInfo {
                     id: 51,
                     label: "GPU 风扇".into(),
                     sensor_temp_id: Some(262),
+                    max_rpm: Some(4800),
                 },
             ],
             sensors: vec![

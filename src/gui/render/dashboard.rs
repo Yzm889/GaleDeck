@@ -252,10 +252,22 @@ fn draw_hero(app: &mut App, c: &mut Canvas, x: f32, y: f32, w: f32, h: f32, comp
         CYAN,
     );
 
+    let proof = if s.fan_mode == FanMode::Extreme {
+        if s.fan_verified {
+            " · 双扇提速已核验"
+        } else if s.fan_alert.is_some() {
+            " · 转速反馈低于预期"
+        } else {
+            " · 转速反馈核验中"
+        }
+    } else {
+        ""
+    };
     let note = format!(
-        "热策略 0x{:02X}  ·  {}",
+        "热策略 0x{:02X}  ·  {}{}",
         s.thermal.profile_id,
-        fan_mode_name(s.fan_mode)
+        fan_mode_name(s.fan_mode),
+        proof
     );
     c.text(
         &note,

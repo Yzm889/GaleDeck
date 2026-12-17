@@ -4,6 +4,7 @@
 mod cooling;
 mod dashboard;
 mod diagnostics;
+mod rules;
 mod scenarios;
 mod tuning;
 
@@ -47,6 +48,7 @@ impl App {
             Page::Scenarios => scenarios::render(self, c, area),
             Page::Tuning => tuning::render(self, c, area),
             Page::Diagnostics => diagnostics::render(self, c, area),
+            Page::Rules => rules::render(self, c, area),
         }
         self.draw_window_controls(c);
         self.draw_toast(c);
@@ -196,6 +198,16 @@ impl App {
             "DIAGNOSTICS",
             Icon::Pulse,
             5,
+        );
+        self.nav_item(
+            c,
+            14.0,
+            458.0,
+            Page::Rules,
+            "自动与预设",
+            "AUTOMATION & PRESETS",
+            Icon::Folder,
+            6,
         );
 
         // Bottom: device card + telemetry status.

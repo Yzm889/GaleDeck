@@ -17,22 +17,53 @@ pub fn render(app: &mut App, c: &mut Canvas, area: Area) {
     );
     let mode = app.snap.fan_mode;
     let mode_col = fan_mode_accent(mode);
-    header_status(
-        app,
-        c,
-        &area,
-        &format!("当前 · {}", fan_mode_name(mode)),
-        mode_col,
-        0.0,
-        area.y - 2.0,
-    );
+    let (status_text, status_col) = if mode == FanMode::Extreme {
+        if app.snap.fan_verified {
+            ("G 100%直驱 · 双扇提速已核验".to_string(), LIME)
+        } else if app.snap.fan_alert.is_some() {
+            ("G 直驱 · RPM反馈低于预期".to_string(), RED)
+        } else {
+            ("G 100%直驱 · 等待 RPM 反馈".to_string(), ORANGE)
+        }
+    } else {
+        (format!("当前 · {}", fan_mode_name(mode)), mode_col)
+    };
+    header_status(app, c, &area, &status_text, status_col, 0.0, area.y - 2.0);
 
     let gap = if compact { 12.0 } else { 18.0 };
     let top_y = area.y + hh;
     let mode_h = if compact { 84.0 } else { 96.0 };
     draw_mode_bar(app, c, area.x, top_y, area.w, mode_h);
 
-    let body_y = top_y + mode_h + gap;
+    let mut body_y = top_y + mode_h + gap;
+    if mode == FanMode::Extreme {
+        if let Some(alert) = app.snap.fan_alert.clone() {
+            let ay = top_y + mode_h + 6.0;
+            c.fill_round(area.x, ay, area.w, 30.0, 9.0, a(RED, 25));
+            c.stroke_round(
+                area.x + 0.5,
+                ay + 0.5,
+                area.w - 1.0,
+                29.0,
+                9.0,
+                a(RED, 105),
+                1.0,
+            );
+            icon(c, area.x + 20.0, ay + 15.0, 6.0, RED, Icon::Warning);
+            let shown = fit_alert(c, &alert, 10.6, area.w - 58.0);
+            c.text(
+                &shown,
+                area.x + 37.0,
+                ay + 8.0,
+                10.6,
+                rgb(255, 192, 198),
+                false,
+                SANS,
+                LEFT,
+            );
+            body_y += 34.0;
+        }
+    }
     let body_h = (area.y + area.h - body_y).max(360.0);
     let left_w = (area.w * 0.61).floor();
     let right_x = area.x + left_w + gap;
@@ -45,6 +76,20 @@ pub fn render(app: &mut App, c: &mut Canvas, area: Area) {
     let manual_h = (body_h - fan_h - gap).max(240.0);
     draw_fans_card(app, c, right_x, body_y, right_w, fan_h, compact);
     draw_manual_card(app, c, right_x, manual_y, right_w, manual_h, compact);
+}
+
+fn fit_alert(c: &mut Canvas, text: &str, size: f32, max_w: f32) -> String {
+    if c.measure(text, size, false, SANS) <= max_w {
+        return text.to_string();
+    }
+    let mut out: Vec<char> = text.chars().collect();
+    while !out.is_empty()
+        && c.measure(&out.iter().collect::<String>(), size, false, SANS) > max_w - 12.0
+    {
+        out.pop();
+    }
+    out.pop();
+    format!("{}…", out.into_iter().collect::<String>())
 }
 
 fn fan_mode_accent(mode: FanMode) -> u32 {
@@ -512,7 +557,21 @@ fn draw_fans_card(app: &mut App, c: &mut Canvas, x: f32, y: f32, w: f32, h: f32,
         LEFT,
     );
     let live_y = y + (if compact { 16.0 } else { 21.0 });
-    dot(c, x + w - 72.0, live_y + 8.0, 3.0, LIME);
+    if app.snap.fan_mode == FanMode::Extreme {
+        let (label, color) = if app.snap.fan_verified {
+            ("反馈 · 双扇提速", LIME)
+        } else if app.snap.fan_alert.is_some() {
+            ("反馈 · 低于预期", RED)
+        } else {
+            ("反馈 · 核验中", ORANGE)
+        };
+        let tw = c.measure(label, 9.8, false, SANS);
+        let tx = x + w - 85.0 - tw;
+        dot(c, tx - 11.0, live_y + 8.0, 3.0, color);
+        c.text(label, tx, live_y + 3.0, 9.8, color, false, SANS, LEFT);
+    } else {
+        dot(c, x + w - 72.0, live_y + 8.0, 3.0, LIME);
+    }
     c.text("RPM", x + w - 22.0, live_y, 9.5, MUTED, true, NUM, RIGHT);
     if !compact {
         c.text(

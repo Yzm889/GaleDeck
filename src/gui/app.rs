@@ -17,14 +17,22 @@ use windows::Win32::Graphics::Gdi::{
     MONITORINFO, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY, PAINTSTRUCT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Controls::Dialogs::{
+    GetOpenFileNameW, GetSaveFileNameW, OFN_EXPLORER, OFN_FILEMUSTEXIST, OFN_HIDEREADONLY,
+    OFN_OVERWRITEPROMPT, OFN_PATHMUSTEXIST, OPENFILENAMEW,
+};
 use windows::Win32::UI::HiDpi::{
     GetDpiForSystem, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
+use windows::Win32::UI::Shell::{
+    Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
+};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 pub const SIDEBAR_W: f32 = 242.0;
 pub const TITLE_H: f32 = 62.0;
+pub const GAMES_PER_PAGE: usize = 10;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Page {
@@ -33,6 +41,7 @@ pub enum Page {
     Scenarios = 2,
     Tuning = 3,
     Diagnostics = 4,
+    Rules = 5,
 }
 
 impl Page {
@@ -43,6 +52,9 @@ impl Page {
             "scenarios" | "profiles" | "modes" | "场景" | "模式" => Some(Page::Scenarios),
             "tuning" | "power" | "调校" => Some(Page::Tuning),
             "diagnostics" | "logs" | "about" | "诊断" => Some(Page::Diagnostics),
+            "rules" | "automation" | "presets" | "托管" | "预设" | "自动与预设" => {
+                Some(Page::Rules)
+            }
             _ => None,
         }
     }
@@ -96,6 +108,15 @@ pub enum Hit {
     WinMin,
     WinMax,
     WinClose,
+    ExportPreset,
+    ImportPreset,
+    AutoDelay(u64),
+    GameFocus,
+    GameAdd,
+    GameRemove(usize),
+    GamePrev,
+    GameNext,
+    ToggleTray,
 }
 
 #[derive(Clone, Debug)]
@@ -155,7 +176,13 @@ pub struct App {
     pub(crate) demo_seeded: bool,
     pub(crate) screenshot_done: bool,
     pub(crate) synced_once: bool,
-    pub(crate) close_requested: bool,
+    pub(crate) game_input: String,
+    pub(crate) game_editing: bool,
+    pub(crate) game_page: usize,
+    pub(crate) tray_added: bool,
+    pub(crate) taskbar_msg: u32,
+    pub(crate) quitting: bool,
+    pub(crate) quit_deadline: Option<Instant>,
 }
 
 impl App {
@@ -197,7 +224,13 @@ impl App {
             demo_seeded: false,
             screenshot_done: false,
             synced_once: false,
-            close_requested: false,
+            game_input: String::new(),
+            game_editing: false,
+            game_page: 0,
+            tray_added: false,
+            taskbar_msg: 0,
+            quitting: false,
+            quit_deadline: None,
             args,
         }
     }
@@ -235,6 +268,144 @@ impl App {
         }
     }
 
+    // ---------- shell integration ----------
+
+    fn tray_icon(&self, action: u32) -> NOTIFYICONDATAW {
+        let mut nid = NOTIFYICONDATAW {
+            cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+            hWnd: self.hwnd,
+            uID: 1,
+            ..Default::default()
+        };
+        if action == NIM_ADD.0 || action == NIM_DELETE.0 {
+            nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
+            nid.uCallbackMessage = WM_APP + 1;
+            nid.hIcon = unsafe { LoadIconW(None, IDI_APPLICATION) }.unwrap_or_default();
+            let tip: Vec<u16> = "GaleDeck · 游匣性能中枢".encode_utf16().collect();
+            for (slot, ch) in nid.szTip.iter_mut().zip(tip.into_iter().take(126)) {
+                *slot = ch;
+            }
+        }
+        nid
+    }
+
+    fn tray_add(&mut self) {
+        if self.tray_added || self.hwnd.0.is_null() {
+            return;
+        }
+        let nid = self.tray_icon(NIM_ADD.0);
+        if unsafe { Shell_NotifyIconW(NIM_ADD, &nid) }.as_bool() {
+            self.tray_added = true;
+        }
+    }
+
+    fn tray_delete(&mut self) {
+        if self.tray_added && !self.hwnd.0.is_null() {
+            let nid = self.tray_icon(NIM_DELETE.0);
+            unsafe {
+                let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
+            }
+            self.tray_added = false;
+        }
+    }
+
+    fn restore_from_tray(&mut self) {
+        unsafe {
+            let _ = ShowWindow(self.hwnd, SW_SHOW);
+            let _ = ShowWindow(self.hwnd, SW_RESTORE);
+            let _ = SetForegroundWindow(self.hwnd);
+        }
+        self.invalidate();
+    }
+
+    fn show_tray_menu(&mut self) {
+        unsafe {
+            let Ok(menu) = CreatePopupMenu() else {
+                return;
+            };
+            let open = wide_null("打开 GaleDeck");
+            let restore = wide_null("恢复接管前状态");
+            let exit = wide_null(self.exit_label());
+            let _ = AppendMenuW(menu, MF_STRING, 1001, PCWSTR(open.as_ptr()));
+            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+            let _ = AppendMenuW(menu, MF_STRING, 1002, PCWSTR(restore.as_ptr()));
+            let _ = AppendMenuW(menu, MF_STRING, 1003, PCWSTR(exit.as_ptr()));
+            let mut point = windows::Win32::Foundation::POINT::default();
+            let _ = GetCursorPos(&mut point);
+            let _ = SetForegroundWindow(self.hwnd);
+            let flags = TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON;
+            let command =
+                TrackPopupMenuEx(menu, flags.0, point.x, point.y, self.hwnd, None).0 as u32;
+            let _ = DestroyMenu(menu);
+            let _ = PostMessageW(Some(self.hwnd), WM_NULL, WPARAM(0), LPARAM(0));
+            self.handle_tray_command(command);
+        }
+    }
+
+    /// Shared by the popup menu and WM_COMMAND, which also makes the three
+    /// shell actions reachable to keyboard/shell integrations.
+    fn handle_tray_command(&mut self, command: u32) {
+        match command {
+            1001 => self.restore_from_tray(),
+            1002 => {
+                if self.synced_once {
+                    self.send(Command::Restore);
+                }
+            }
+            1003 => self.request_quit(),
+            _ => {}
+        }
+    }
+
+    fn exit_label(&self) -> &'static str {
+        if self.synced_once && (self.snap.owned || self.snap.rollback_available) {
+            "交还固件并退出"
+        } else {
+            "退出 GaleDeck"
+        }
+    }
+
+    fn request_close(&mut self) {
+        if self.quitting {
+            return;
+        }
+        if !self.args.simulate && self.snap.close_to_tray {
+            self.tray_add();
+            unsafe {
+                let _ = ShowWindow(self.hwnd, SW_HIDE);
+            }
+        } else {
+            self.request_quit();
+        }
+    }
+
+    fn request_quit(&mut self) {
+        if self.quitting || self.hwnd.0.is_null() {
+            return;
+        }
+        self.quitting = true;
+        self.game_editing = false;
+        self.quit_deadline = Some(Instant::now() + Duration::from_millis(3600));
+        if self.args.simulate {
+            self.tray_delete();
+            unsafe {
+                let _ = DestroyWindow(self.hwnd);
+            }
+        } else {
+            self.send(Command::QuitGracefully);
+            self.invalidate();
+        }
+    }
+
+    fn worker_stopped(&mut self) {
+        self.tray_delete();
+        if !self.hwnd.0.is_null() {
+            unsafe {
+                let _ = DestroyWindow(self.hwnd);
+            }
+        }
+    }
+
     // ---------- worker events ----------
 
     fn process_worker(&mut self) {
@@ -259,6 +430,10 @@ impl App {
                     self.toast(msg, LogLevel::Error);
                 }
                 Event::Barrier(_) => {}
+                Event::Stopped => {
+                    self.quitting = true;
+                    self.worker_stopped();
+                }
             }
         }
         if changed {
@@ -297,6 +472,8 @@ impl App {
         let prev_error = self.snap.error.clone();
         let prev_notice = self.snap.notice.clone();
         self.snap = s;
+        let page_len = self.snap.game_processes.len().max(1).div_ceil(10);
+        self.game_page = self.game_page.min(page_len.saturating_sub(1));
         if !first {
             if self.snap.error.is_some() && self.snap.error != prev_error {
                 if let Some(e) = self.snap.error.clone() {
@@ -429,6 +606,9 @@ impl App {
             return;
         };
         let hit = region.hit;
+        if !matches!(hit, Hit::GameFocus) {
+            self.game_editing = false;
+        }
         match hit {
             Hit::Nav(page) => {
                 self.page = page;
@@ -592,12 +772,110 @@ impl App {
                 }
             },
             Hit::WinClose => {
-                self.close_requested = true;
-                unsafe {
-                    let _ = PostMessageW(Some(self.hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+                self.request_close();
+            }
+            Hit::ExportPreset => {
+                let _ = self.paths.exports_dir();
+                let name = format!("GaleDeck-preset-{}.galedeck.ini", unix_ms());
+                if let Some(path) = self.file_dialog(true, &name, "导出 GaleDeck 可移植预设")
+                {
+                    self.send(Command::ExportPreset { path });
                 }
             }
+            Hit::ImportPreset => {
+                if let Some(path) = self.file_dialog(false, "", "导入 GaleDeck 可移植预设") {
+                    self.send(Command::ImportPreset { path });
+                }
+            }
+            Hit::AutoDelay(ms) => {
+                self.send(Command::SetAutoDelay(ms));
+            }
+            Hit::GameFocus => {
+                self.game_editing = true;
+            }
+            Hit::GameAdd => self.add_game_from_input(),
+            Hit::GameRemove(index) => {
+                if let Some(name) = self.snap.game_processes.get(index).cloned() {
+                    self.send(Command::RemoveGame { name });
+                }
+            }
+            Hit::GamePrev => {
+                self.game_page = self.game_page.saturating_sub(1);
+                self.invalidate();
+            }
+            Hit::GameNext => {
+                let last = self.snap.game_processes.len().saturating_sub(1) / GAMES_PER_PAGE;
+                self.game_page = (self.game_page + 1).min(last);
+                self.invalidate();
+            }
+            Hit::ToggleTray => {
+                self.send(Command::SetCloseToTray(!self.snap.close_to_tray));
+            }
         }
+    }
+
+    fn add_game_from_input(&mut self) {
+        let name = self.game_input.trim().to_string();
+        if name.is_empty() {
+            return;
+        }
+        if name.chars().count() > 120 {
+            self.toast(
+                "进程名过长，请填写 120 个字符以内的游戏可执行文件名",
+                LogLevel::Warn,
+            );
+            return;
+        }
+        self.send(Command::AddGame { name });
+        self.game_input.clear();
+        self.game_editing = true;
+        self.invalidate();
+    }
+
+    fn file_dialog(&self, save: bool, default_name: &str, title: &str) -> Option<PathBuf> {
+        let mut buffer: Vec<u16> = default_name
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        buffer.resize(32768, 0);
+        let filter: Vec<u16> = "GaleDeck 预设 (*.ini)\0*.ini\0所有文件 (*.*)\0*.*\0\0"
+            .encode_utf16()
+            .collect();
+        let initial = self.paths.exports_dir();
+        let initial_w = wide_null(&initial.to_string_lossy());
+        let title_w = wide_null(title);
+        let mut ofn = OPENFILENAMEW {
+            lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
+            hwndOwner: self.hwnd,
+            lpstrFilter: PCWSTR(filter.as_ptr()),
+            nFilterIndex: 1,
+            lpstrFile: windows::core::PWSTR(buffer.as_mut_ptr()),
+            nMaxFile: buffer.len() as u32,
+            lpstrInitialDir: PCWSTR(initial_w.as_ptr()),
+            lpstrTitle: PCWSTR(title_w.as_ptr()),
+            lpstrDefExt: PCWSTR::null(),
+            Flags: if save {
+                OFN_EXPLORER | OFN_PATHMUSTEXIST | OFN_OVERWRITEPROMPT | OFN_HIDEREADONLY
+            } else {
+                OFN_EXPLORER | OFN_PATHMUSTEXIST | OFN_FILEMUSTEXIST | OFN_HIDEREADONLY
+            },
+            ..Default::default()
+        };
+        // Keep the extension buffer alive across the API call.
+        let ext = wide_null("ini");
+        ofn.lpstrDefExt = PCWSTR(ext.as_ptr());
+        let ok = unsafe {
+            if save {
+                GetSaveFileNameW(&mut ofn).as_bool()
+            } else {
+                GetOpenFileNameW(&mut ofn).as_bool()
+            }
+        };
+        if !ok {
+            return None;
+        }
+        let end = buffer.iter().position(|&c| c == 0).unwrap_or(buffer.len());
+        Some(PathBuf::from(String::from_utf16_lossy(&buffer[..end])))
     }
 
     fn ensure_power_draft(&mut self) {
@@ -802,9 +1080,44 @@ impl App {
                     0x33 => self.page = Page::Scenarios,
                     0x34 => self.page = Page::Tuning,
                     0x35 => self.page = Page::Diagnostics,
+                    0x36 => self.page = Page::Rules,
                     0x1B => {
                         self.drag = None;
                         self.hover = None;
+                        self.game_editing = false;
+                    }
+                    _ => {}
+                }
+                self.invalidate();
+                Some(LRESULT(0))
+            }
+            WM_CREATE => {
+                unsafe {
+                    let taskbar = wide_null("TaskbarCreated");
+                    self.taskbar_msg = RegisterWindowMessageW(PCWSTR(taskbar.as_ptr()));
+                }
+                if !self.args.simulate {
+                    self.tray_add();
+                }
+                Some(LRESULT(0))
+            }
+            WM_CHAR => {
+                if !self.game_editing {
+                    return None;
+                }
+                let code = wparam.0 as u32;
+                match code {
+                    8 => {
+                        self.game_input.pop();
+                    }
+                    13 => self.add_game_from_input(),
+                    27 => self.game_editing = false,
+                    c if c >= 32 && c != 127 => {
+                        if self.game_input.chars().count() < 120 {
+                            if let Some(ch) = char::from_u32(c) {
+                                self.game_input.push(ch);
+                            }
+                        }
                     }
                     _ => {}
                 }
@@ -812,16 +1125,36 @@ impl App {
                 Some(LRESULT(0))
             }
             WM_CLOSE => {
-                unsafe {
-                    let _ = DestroyWindow(self.hwnd);
+                self.request_close();
+                Some(LRESULT(0))
+            }
+            WM_COMMAND => {
+                let id = (wparam.0 & 0xFFFF) as u32;
+                if (1001..=1003).contains(&id) {
+                    self.handle_tray_command(id);
                 }
                 Some(LRESULT(0))
             }
             WM_DESTROY => {
                 unsafe {
                     let _ = KillTimer(Some(self.hwnd), 1);
+                    self.tray_delete();
                     PostQuitMessage(0);
                 }
+                Some(LRESULT(0))
+            }
+            _ if msg == WM_APP + 1 => {
+                let event = lparam.0 as u32;
+                if event == WM_LBUTTONUP || event == WM_LBUTTONDBLCLK {
+                    self.restore_from_tray();
+                } else if event == WM_RBUTTONUP || event == WM_CONTEXTMENU {
+                    self.show_tray_menu();
+                }
+                Some(LRESULT(0))
+            }
+            _ if msg == self.taskbar_msg && msg != 0 => {
+                // Explorer restarted: re-register the icon without disturbing control.
+                self.tray_add();
                 Some(LRESULT(0))
             }
             _ => None,
@@ -884,6 +1217,18 @@ impl App {
     }
 
     fn timer_tick(&mut self) {
+        if let Some(deadline) = self.quit_deadline {
+            if Instant::now() >= deadline && !self.hwnd.0.is_null() {
+                self.tray_delete();
+                unsafe {
+                    let _ = DestroyWindow(self.hwnd);
+                }
+                return;
+            }
+        }
+        if self.quitting {
+            return;
+        }
         let elapsed = self.started.elapsed();
         if !self.action_sent {
             if let Some(action) = self.args.demo_action.clone() {
@@ -903,14 +1248,8 @@ impl App {
                 if let Some(path) = self.args.screenshot.clone() {
                     self.take_screenshot(&path);
                     self.screenshot_done = true;
-                    unsafe {
-                        PostQuitMessage(0);
-                    }
-                } else {
-                    unsafe {
-                        let _ = PostMessageW(Some(self.hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
-                    }
                 }
+                self.request_quit();
             }
         }
     }
@@ -1035,6 +1374,12 @@ fn placeholder_snapshot() -> Snapshot {
         manual: vec![58, 58],
         telemetry_log: false,
         rollback_available: false,
+        fan_alert: None,
+        fan_verified: false,
+        auto_pending: None,
+        close_to_tray: true,
+        game_processes: Vec::new(),
+        auto_delay_ms: 3000,
         notice: None,
     }
 }
@@ -1078,6 +1423,10 @@ fn demo_commands(action: &str) -> Vec<Command> {
         })],
         _ => vec![],
     }
+}
+
+fn wide_null(text: &str) -> Vec<u16> {
+    text.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {

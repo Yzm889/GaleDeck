@@ -57,6 +57,10 @@ pub struct Config {
     pub telemetry_log: bool,
     pub poll_ms: u64,
     pub game_processes: Vec<String>,
+    /// The title-bar close button hides to the notification area instead of quitting.
+    pub close_to_tray: bool,
+    /// A context change has to stay stable for this long before auto mode acts.
+    pub auto_delay_ms: u64,
 }
 
 impl Default for Config {
@@ -74,6 +78,8 @@ impl Default for Config {
             power_tuning: ScenarioId::Balanced.power().unwrap_or_default(),
             telemetry_log: true,
             poll_ms: 1000,
+            close_to_tray: true,
+            auto_delay_ms: 3000,
             game_processes: [
                 "Cyberpunk2077.exe",
                 "GTA5.exe",
@@ -94,10 +100,14 @@ impl Default for Config {
 
 impl Config {
     pub fn load(paths: &AppPaths) -> Self {
-        let mut cfg = Self::default();
         let Ok(text) = fs::read_to_string(paths.config()) else {
-            return cfg;
+            return Self::default();
         };
+        Self::parse_text(&text)
+    }
+
+    fn parse_text(text: &str) -> Self {
+        let mut cfg = Self::default();
         let kv = parse_kv(&text);
         if let Some(v) = kv.get("auto_enabled") {
             cfg.auto_enabled = parse_bool(v);
@@ -113,6 +123,12 @@ impl Config {
         }
         if let Some(v) = kv.get("telemetry_log") {
             cfg.telemetry_log = parse_bool(v);
+        }
+        if let Some(v) = kv.get("close_to_tray") {
+            cfg.close_to_tray = parse_bool(v);
+        }
+        if let Some(v) = kv.get("auto_delay_ms").and_then(|v| v.parse::<u64>().ok()) {
+            cfg.auto_delay_ms = v.clamp(500, 30_000);
         }
         if let Some(v) = kv.get("fan_mode").and_then(|v| FanMode::parse(v)) {
             cfg.fan_mode = v;
@@ -172,21 +188,26 @@ impl Config {
         cfg
     }
 
-    pub fn save(&self, paths: &AppPaths) -> Result<(), String> {
-        paths.ensure().map_err(|e| e.to_string())?;
+    fn to_text(&self, preset: bool) -> String {
         let b = |v: bool| if v { "1" } else { "0" };
         let curve: Vec<String> = self.curve.iter().map(|v| v.to_string()).collect();
-        let text = format!(
-            "# GaleDeck configuration\n\
-auto_enabled={}\nauto_game={}\nauto_battery={}\npower_link={}\ntelemetry_log={}\n\
+        let header = if preset {
+            "# GaleDeck preset v1\npreset_version=1\n"
+        } else {
+            "# GaleDeck configuration v3\n"
+        };
+        format!(
+            "{header}auto_enabled={}\nauto_game={}\nauto_battery={}\nauto_delay_ms={}\npower_link={}\ntelemetry_log={}\nclose_to_tray={}\n\
 fan_mode={}\nmanual_cpu={}\nmanual_gpu={}\ncurve={}\ncurve_name={}\npoll_ms={}\n\
 game_processes={}\n\
 power_boost_ac={}\npower_boost_dc={}\npower_epp_ac={}\npower_epp_dc={}\npower_max_ac={}\npower_max_dc={}\n",
             b(self.auto_enabled),
             b(self.auto_game),
             b(self.auto_battery),
+            self.auto_delay_ms,
             b(self.power_link),
             b(self.telemetry_log),
+            b(self.close_to_tray),
             self.fan_mode.key(),
             self.manual_cpu,
             self.manual_gpu,
@@ -200,8 +221,87 @@ power_boost_ac={}\npower_boost_dc={}\npower_epp_ac={}\npower_epp_dc={}\npower_ma
             self.power_tuning.epp_dc,
             self.power_tuning.max_ac,
             self.power_tuning.max_dc,
-        );
-        write_atomic(&paths.config(), text.as_bytes())
+        )
+    }
+
+    pub fn save(&self, paths: &AppPaths) -> Result<(), String> {
+        paths.ensure().map_err(|e| e.to_string())?;
+        write_atomic(&paths.config(), self.to_text(false).as_bytes())
+    }
+
+    /// Portable, versioned snapshot of preferences and tuning values. No hardware
+    /// baseline or machine-specific rollback journal is included.
+    pub fn export_preset(&self, path: &Path) -> Result<(), String> {
+        write_atomic(path, self.to_text(true).as_bytes())
+    }
+
+    pub fn import_preset(path: &Path) -> Result<Self, String> {
+        let text = fs::read_to_string(path).map_err(|e| format!("读取预设失败：{e}"))?;
+        if !text
+            .lines()
+            .next()
+            .unwrap_or("")
+            .trim()
+            .eq_ignore_ascii_case("# GaleDeck preset v1")
+        {
+            return Err("这不是 GaleDeck v1 预设文件；请选择由 GaleDeck 导出的 .ini".into());
+        }
+        let kv = parse_kv(&text);
+        if kv.get("preset_version").map(String::as_str) != Some("1") {
+            return Err("预设版本不受支持，需要 preset_version=1".into());
+        }
+        // A tuning file must carry the core keys rather than silently importing
+        // an unrelated or truncated INI as defaults.
+        for required in [
+            "fan_mode",
+            "curve",
+            "manual_cpu",
+            "manual_gpu",
+            "power_epp_ac",
+        ] {
+            if !kv.contains_key(required) {
+                return Err(format!("预设不完整，缺少字段 {required}"));
+            }
+        }
+        let parsed = Self::parse_text(&text);
+        if parsed.curve.len() != CURVE_TEMPS.len() {
+            return Err("预设曲线必须包含 6 个温控节点".into());
+        }
+        Ok(parsed)
+    }
+
+    /// Add a foreground executable name. Only a basename is stored; the
+    /// comparison is case-insensitive and never matches a path or window title.
+    pub fn add_game(&mut self, name: &str) -> Result<String, String> {
+        let cleaned = name.trim().trim_matches('"');
+        let base = cleaned.rsplit(['\\', '/']).next().unwrap_or("").trim();
+        if base.is_empty() || base.len() > 120 || base.contains([',', '\r', '\n', '=']) {
+            return Err("进程名需为不含逗号、等号或换行的可执行文件名，例如 game.exe".into());
+        }
+        if !base.to_ascii_lowercase().ends_with(".exe") {
+            return Err("请填写完整进程名并以 .exe 结尾，例如 game.exe".into());
+        }
+        if self
+            .game_processes
+            .iter()
+            .any(|x| x.eq_ignore_ascii_case(base))
+        {
+            return Err(format!("{base} 已在游戏名单中"));
+        }
+        self.game_processes.push(base.to_string());
+        Ok(base.to_string())
+    }
+
+    pub fn remove_game(&mut self, name: &str) -> Result<String, String> {
+        let target = name.trim().trim_matches('"');
+        let Some(pos) = self
+            .game_processes
+            .iter()
+            .position(|x| x.eq_ignore_ascii_case(target))
+        else {
+            return Err(format!("游戏名单中没有 {target}"));
+        };
+        Ok(self.game_processes.remove(pos))
     }
 }
 

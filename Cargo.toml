@@ -1,6 +1,6 @@
 [package]
 name = "galedeck"
-version = "0.2.2"
+version = "0.3.0"
 edition = "2021"
 rust-version = "1.82"
 description = "GaleDeck — a lightweight native performance center for Dell G-series laptops"
@@ -39,6 +39,7 @@ windows = { version = "0.62.2", features = [
   "Win32_System_Variant",
   "Win32_System_Wmi",
   "Win32_UI_Input_KeyboardAndMouse",
+  "Win32_UI_Controls_Dialogs",
   "Win32_UI_HiDpi",
   "Win32_UI_Shell",
   "Win32_UI_WindowsAndMessaging",

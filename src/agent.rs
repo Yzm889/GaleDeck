@@ -18,6 +18,33 @@ const FAN_WRITE_COOLDOWN_MS: u128 = 1200;
 /// G Extreme keep both channels refreshed at sub-second cadence. Telemetry
 /// sampling itself takes part of each period, so this is the worker wait.
 const EXTREME_PUMP_WAIT_MS: u64 = 320;
+/// Let the EC spin up before judging its RPM telemetry. The pump keeps running
+/// during this observation window; a failed check never lowers fan commands.
+const FAN_VERIFY_DELAY_MS: u64 = 8_000;
+const FAN_MIN_RISE_RPM: u32 = 300;
+
+/// RPM needed before a G write is reported as a verified speed-up. With a
+/// firmware-reported ceiling, a fan below 90% must both rise meaningfully and
+/// reach at least 80% of that ceiling. This avoids passing a slow ramp merely
+/// because it crossed an arbitrary absolute RPM. Fans already above 90% only
+/// need to stay within 5% of their starting speed. Without a ceiling, a
+/// measured rise of at least 300 RPM is required.
+fn required_fan_rpm(baseline_rpm: u32, max_rpm: Option<u32>) -> u32 {
+    if let Some(limit) = max_rpm.filter(|v| (2_000..=12_000).contains(v)) {
+        if baseline_rpm >= limit.saturating_mul(90) / 100 {
+            return baseline_rpm.saturating_sub(limit / 20);
+        }
+        return (limit.saturating_mul(80) / 100).max(baseline_rpm.saturating_add(FAN_MIN_RISE_RPM));
+    }
+    baseline_rpm.saturating_add(FAN_MIN_RISE_RPM)
+}
+
+#[derive(Clone, Debug)]
+struct FanGuard {
+    started: Instant,
+    baseline: Vec<(u8, Option<u32>)>,
+    peak: Vec<(u8, u32)>,
+}
 
 #[derive(Clone, Debug)]
 pub enum Command {
@@ -40,6 +67,21 @@ pub enum Command {
     SetPowerLink(bool),
     ApplyPower(PowerSettings),
     SetTelemetry(bool),
+    SetCloseToTray(bool),
+    SetAutoDelay(u64),
+    AddGame {
+        name: String,
+    },
+    RemoveGame {
+        name: String,
+    },
+    /// Import and apply a portable preset, explicitly requested by the user.
+    ImportPreset {
+        path: PathBuf,
+    },
+    ExportPreset {
+        path: PathBuf,
+    },
     Refresh,
     Restore,
     ExportCsv {
@@ -50,6 +92,8 @@ pub enum Command {
     Barrier {
         id: u64,
     },
+    /// Stop the worker after handing thermal control back to the firmware.
+    QuitGracefully,
     Shutdown,
 }
 
@@ -59,6 +103,7 @@ pub enum Event {
     Log(LogEntry),
     Fatal(String),
     Barrier(u64),
+    Stopped,
 }
 
 pub struct WorkerHandle {
@@ -165,6 +210,11 @@ struct Agent {
     owned: bool,
     last_fan_write: Option<Instant>,
     last_rule_key: Option<String>,
+    pending_rule: Option<(String, Instant)>,
+    auto_pending: Option<String>,
+    fan_guard: Option<FanGuard>,
+    fan_alert: Option<String>,
+    fan_verified: bool,
     failsafe_active: bool,
     missing_temp_ticks: u32,
     start: Instant,
@@ -215,6 +265,11 @@ impl Agent {
             owned: false,
             last_fan_write: None,
             last_rule_key: None,
+            pending_rule: None,
+            auto_pending: None,
+            fan_guard: None,
+            fan_alert: None,
+            fan_verified: false,
             failsafe_active: false,
             missing_temp_ticks: 0,
             start: Instant::now(),
@@ -240,21 +295,37 @@ impl Agent {
     fn handle(&mut self, cmd: Command) -> bool {
         match cmd {
             Command::Shutdown => return false,
+            Command::QuitGracefully => {
+                self.shutdown_release();
+                let _ = self.tx.send(Event::Stopped);
+                return false;
+            }
             Command::Tick => self.tick(),
             Command::SetScenario(id) => {
                 if id == ScenarioId::Custom {
                     self.log(LogLevel::Warn, "自定义场景由散热控制页的曲线/手动模式进入");
                 } else {
                     match self.activate_scenario(id, "手动选择") {
-                        Ok(()) => {}
+                        Ok(()) => {
+                            // A deliberate manual choice wins over the current
+                            // automation context until power/game context changes.
+                            self.last_rule_key = self.current_rule_key();
+                            self.pending_rule = None;
+                            self.auto_pending = None;
+                        }
                         Err(e) => self.log(LogLevel::Error, e),
                     }
                 }
                 self.emit_snapshot();
             }
             Command::SetFanMode(mode) => {
-                if let Err(e) = self.activate_fan_mode(mode) {
-                    self.log(LogLevel::Error, e);
+                match self.activate_fan_mode(mode) {
+                    Ok(()) => {
+                        self.last_rule_key = self.current_rule_key();
+                        self.pending_rule = None;
+                        self.auto_pending = None;
+                    }
+                    Err(e) => self.log(LogLevel::Error, e),
                 }
                 self.emit_snapshot();
             }
@@ -266,6 +337,10 @@ impl Agent {
                 }
                 if let Err(e) = self.activate_fan_mode(FanMode::Manual) {
                     self.log(LogLevel::Error, e);
+                } else {
+                    self.last_rule_key = self.current_rule_key();
+                    self.pending_rule = None;
+                    self.auto_pending = None;
                 }
                 self.emit_snapshot();
             }
@@ -296,13 +371,18 @@ impl Agent {
                 self.cfg.auto_game = game;
                 self.cfg.auto_battery = battery;
                 self.last_rule_key = None;
+                self.pending_rule = None;
+                self.auto_pending = None;
                 if let Err(e) = self.save_cfg() {
                     self.log(LogLevel::Warn, e);
                 }
                 if enabled {
                     self.log(
                         LogLevel::Action,
-                        "智能场景已开启：游戏前台 → G 极速；离电 → 续航；插电日常 → 均衡（离电策略/游戏识别可按开关裁剪）",
+                        format!(
+                            "智能场景已开启：游戏前台 → G 极速；离电 → 续航；插电日常 → 均衡；上下文稳定 {} ms 后切换",
+                            self.cfg.auto_delay_ms
+                        ),
                     );
                     // Re-arm so the next policy pass applies the current rule.
                     self.run_automation();
@@ -345,6 +425,78 @@ impl Agent {
                 );
                 self.emit_snapshot();
             }
+            Command::SetCloseToTray(on) => {
+                self.cfg.close_to_tray = on;
+                if let Err(e) = self.save_cfg() {
+                    self.log(LogLevel::Warn, e);
+                }
+                self.log(
+                    LogLevel::Info,
+                    if on {
+                        "关闭主窗口将隐藏到托盘；请从托盘菜单选择“彻底退出”交还固件"
+                    } else {
+                        "关闭主窗口将交还固件并退出 GaleDeck"
+                    },
+                );
+                self.emit_snapshot();
+            }
+            Command::SetAutoDelay(ms) => {
+                let old = self.cfg.auto_delay_ms;
+                self.cfg.auto_delay_ms = ms.clamp(500, 30_000);
+                // Restart the observation window when a pending context has
+                // not yet fired; an already applied context must not re-fire.
+                if self.pending_rule.is_some() {
+                    self.pending_rule = None;
+                    self.auto_pending = None;
+                }
+                if let Err(e) = self.save_cfg() {
+                    self.log(LogLevel::Warn, e);
+                }
+                if old != self.cfg.auto_delay_ms {
+                    self.log(
+                        LogLevel::Info,
+                        format!(
+                            "自动切换防抖时间已设为 {} ms；上下文需持续稳定后才执行",
+                            self.cfg.auto_delay_ms
+                        ),
+                    );
+                }
+                self.emit_snapshot();
+            }
+            Command::AddGame { name } => {
+                match self.cfg.add_game(&name) {
+                    Ok(added) => {
+                        if let Err(e) = self.save_cfg() {
+                            let _ = self.cfg.remove_game(&added);
+                            self.log(LogLevel::Error, format!("游戏名单未保存：{e}"));
+                        } else {
+                            self.log(
+                                LogLevel::Good,
+                                format!("已加入游戏名单：{added}（仅匹配前台进程名）"),
+                            );
+                        }
+                    }
+                    Err(e) => self.log(LogLevel::Warn, e),
+                }
+                self.emit_snapshot();
+            }
+            Command::RemoveGame { name } => {
+                let previous = self.cfg.game_processes.clone();
+                match self.cfg.remove_game(&name) {
+                    Ok(removed) => {
+                        if let Err(e) = self.save_cfg() {
+                            self.cfg.game_processes = previous;
+                            self.log(LogLevel::Error, format!("游戏名单未保存：{e}"));
+                        } else {
+                            self.log(LogLevel::Info, format!("已从游戏名单移除：{removed}"));
+                        }
+                    }
+                    Err(e) => self.log(LogLevel::Warn, e),
+                }
+                self.emit_snapshot();
+            }
+            Command::ImportPreset { path } => self.import_preset(&path),
+            Command::ExportPreset { path } => self.export_preset(&path),
             Command::Refresh => match self.backend.probe() {
                 Ok(caps) => {
                     self.caps = caps;
@@ -439,12 +591,15 @@ impl Agent {
             self.fan_mode = FanMode::Extreme;
             self.targets = pairs.clone();
             self.last_applied = pairs;
-            self.last_fan_write = Some(Instant::now());
+            let now = Instant::now();
+            self.last_fan_write = Some(now);
+            self.begin_fan_guard(now);
         } else {
             self.fan_mode = FanMode::Firmware;
             self.targets.clear();
             self.last_applied.clear();
             self.last_fan_write = None;
+            self.clear_fan_guard();
         }
         self.active_scenario = Some(id);
         self.owned = true;
@@ -569,6 +724,7 @@ impl Agent {
         self.missing_temp_ticks = 0;
         self.failsafe_active = false;
         self.last_rule_key = self.current_rule_key();
+        self.clear_fan_guard();
         self.cfg.fan_mode = mode;
         if let Err(e) = self.save_cfg() {
             self.log(LogLevel::Warn, e);
@@ -604,6 +760,9 @@ impl Agent {
         self.targets.clear();
         self.last_applied.clear();
         self.failsafe_active = false;
+        self.clear_fan_guard();
+        self.pending_rule = None;
+        self.auto_pending = None;
         self.cfg.fan_mode = FanMode::Firmware;
         let _ = self.save_cfg();
         self.log(
@@ -771,6 +930,118 @@ impl Agent {
         self.last_fan_write = Some(Instant::now());
     }
 
+    fn begin_fan_guard(&mut self, now: Instant) {
+        let baseline: Vec<(u8, Option<u32>)> = self
+            .caps
+            .fans
+            .iter()
+            .map(|fan| (fan.id, self.last_thermal.fan(fan.id).and_then(|f| f.rpm)))
+            .collect();
+        let peak = baseline
+            .iter()
+            .map(|(id, rpm)| (*id, rpm.unwrap_or(0)))
+            .collect();
+        self.fan_guard = Some(FanGuard {
+            started: now,
+            baseline,
+            peak,
+        });
+        self.fan_alert = None;
+        self.fan_verified = false;
+    }
+
+    fn clear_fan_guard(&mut self) {
+        self.fan_guard = None;
+        self.fan_alert = None;
+        self.fan_verified = false;
+    }
+
+    /// Closed loop for G full speed: keep issuing 100% while independently
+    /// watching the firmware's RPM counters. WMI return value alone is never
+    /// presented as evidence that a fan actually accelerated.
+    fn observe_fan_feedback(&mut self, now: Instant) {
+        if self.fan_mode != FanMode::Extreme || !self.telem_ok {
+            return;
+        }
+        let (passed, slow, peaks) = {
+            let Some(guard) = self.fan_guard.as_mut() else {
+                return;
+            };
+            for fan in &self.caps.fans {
+                if let Some(rpm) = self.last_thermal.fan(fan.id).and_then(|f| f.rpm) {
+                    if let Some((_, peak)) = guard.peak.iter_mut().find(|(id, _)| *id == fan.id) {
+                        *peak = (*peak).max(rpm);
+                    }
+                }
+            }
+            if now.saturating_duration_since(guard.started).as_millis()
+                < FAN_VERIFY_DELAY_MS as u128
+            {
+                return;
+            }
+            let mut slow = Vec::new();
+            let mut peaks = Vec::new();
+            for fan in &self.caps.fans {
+                let base = guard
+                    .baseline
+                    .iter()
+                    .find(|(id, _)| *id == fan.id)
+                    .and_then(|(_, rpm)| *rpm)
+                    .unwrap_or(0);
+                let peak = guard
+                    .peak
+                    .iter()
+                    .find(|(id, _)| *id == fan.id)
+                    .map(|(_, rpm)| *rpm)
+                    .unwrap_or(0);
+                let rise = peak.saturating_sub(base);
+                let expected = required_fan_rpm(base, fan.max_rpm);
+                peaks.push(format!("{} {} RPM", fan.label, peak));
+                if peak < expected {
+                    let ceiling = fan
+                        .max_rpm
+                        .map(|v| format!("固件上限 {v} RPM"))
+                        .unwrap_or_else(|| "上限未上报".into());
+                    slow.push(format!(
+                        "{} 峰值 {} RPM（基线 {}，仅 +{}；预期至少 {}，{}）",
+                        fan.label, peak, base, rise, expected, ceiling
+                    ));
+                }
+            }
+            (!self.caps.fans.is_empty() && slow.is_empty(), slow, peaks)
+        };
+        if passed {
+            if self.fan_verified {
+                return;
+            }
+            self.fan_verified = true;
+            let was_warning = self.fan_alert.take().is_some();
+            self.log(
+                LogLevel::Good,
+                format!(
+                    "{}双风扇提速核验通过：{}（100% 占空比直驱，已持续保活）",
+                    if was_warning {
+                        "G 反馈恢复："
+                    } else {
+                        "G "
+                    },
+                    peaks.join(" · ")
+                ),
+            );
+        } else {
+            self.fan_verified = false;
+            let first_failure = self.fan_alert.is_none();
+            let message = format!(
+                "G 转速反馈低于预期：{}。仍持续发送 100% 指令；请检查供电、散热环境或固件，必要时退出以交还固件。",
+                slow.join("；")
+            );
+            self.fan_alert = Some(message.clone());
+            if first_failure {
+                self.log(LogLevel::Warn, message);
+            }
+        }
+    }
+
     fn current_rule_key(&self) -> Option<String> {
         if !self.cfg.auto_enabled {
             return None;
@@ -806,13 +1077,16 @@ impl Agent {
     fn run_automation(&mut self) {
         if !self.cfg.auto_enabled {
             self.last_rule_key = None;
+            self.pending_rule = None;
+            self.auto_pending = None;
             return;
         }
         let key = self.current_rule_key().unwrap_or_default();
         if self.last_rule_key.as_deref() == Some(key.as_str()) {
+            self.pending_rule = None;
+            self.auto_pending = None;
             return;
         }
-        self.last_rule_key = Some(key);
         let game = self.game_in_foreground();
         let on_ac = self.last_system.on_ac;
         let (desired, why) = if on_ac && game.is_some() {
@@ -830,17 +1104,50 @@ impl Agent {
         } else {
             (None, String::new())
         };
-        if let Some(id) = desired {
-            let aligned = self.active_scenario == Some(id)
-                && match id {
-                    ScenarioId::GMode => self.fan_mode == FanMode::Extreme,
-                    _ => self.fan_mode == FanMode::Firmware,
-                };
-            if !aligned {
-                if let Err(e) = self.activate_scenario(id, &why) {
-                    self.log(LogLevel::Error, format!("自动切换失败：{e}"));
-                }
+        let Some(id) = desired else {
+            // The user disabled both relevant automatic rules. Observing a
+            // context change is not a reason to touch the hardware.
+            self.last_rule_key = Some(key);
+            self.pending_rule = None;
+            self.auto_pending = None;
+            return;
+        };
+        let aligned = self.active_scenario == Some(id)
+            && match id {
+                ScenarioId::GMode => self.fan_mode == FanMode::Extreme,
+                _ => self.fan_mode == FanMode::Firmware,
+            };
+        if aligned {
+            self.last_rule_key = Some(key);
+            self.pending_rule = None;
+            self.auto_pending = None;
+            return;
+        }
+        let now = Instant::now();
+        let started = match &self.pending_rule {
+            Some((pending_key, since)) if pending_key == &key => *since,
+            _ => {
+                self.pending_rule = Some((key.clone(), now));
+                now
             }
+        };
+        let elapsed_ms = now.saturating_duration_since(started).as_millis() as u64;
+        if elapsed_ms < self.cfg.auto_delay_ms {
+            self.auto_pending = Some(format!(
+                "{} · 等待确认 {}/{} ms",
+                id.name(),
+                elapsed_ms,
+                self.cfg.auto_delay_ms
+            ));
+            return;
+        }
+        // Consume this context. A failed write is logged once rather than
+        // hammering firmware on every sample; an explicit context change rearms.
+        self.pending_rule = None;
+        self.auto_pending = None;
+        self.last_rule_key = Some(key);
+        if let Err(e) = self.activate_scenario(id, &why) {
+            self.log(LogLevel::Error, format!("自动切换失败：{e}"));
         }
     }
 
@@ -859,6 +1166,7 @@ impl Agent {
             }
         }
         self.last_system = self.backend.sample_system();
+        self.observe_fan_feedback(Instant::now());
         if self.telem_ok {
             match self.backend.read_power() {
                 Ok(p) => {
@@ -1049,6 +1357,95 @@ impl Agent {
         }
     }
 
+    fn export_preset(&self, path: &PathBuf) {
+        match self.cfg.export_preset(path) {
+            Ok(()) => self.log(
+                LogLevel::Good,
+                format!(
+                    "预设已导出 → {}（{} 条游戏规则；不包含机器专属回滚快照）",
+                    path.display(),
+                    self.cfg.game_processes.len()
+                ),
+            ),
+            Err(e) => self.log(LogLevel::Error, format!("导出预设失败：{e}")),
+        }
+    }
+
+    fn import_preset(&mut self, path: &PathBuf) {
+        let imported = match Config::import_preset(path) {
+            Ok(cfg) => cfg,
+            Err(e) => {
+                self.log(LogLevel::Error, e);
+                self.emit_snapshot();
+                return;
+            }
+        };
+        let label = format!(
+            "{} 调校 · {} 条游戏规则 · 自动托管 {}",
+            match imported.fan_mode {
+                FanMode::Firmware => "固件",
+                FanMode::Curve => "智能曲线",
+                FanMode::Manual => "手动定速",
+                FanMode::Extreme => "G 狂暴",
+            },
+            imported.game_processes.len(),
+            if imported.auto_enabled { "开" } else { "关" }
+        );
+        let imported_mode = imported.fan_mode;
+        let imported_power = imported.power_tuning.clone().clamped();
+        // This is an explicit user import: replace preferences, then apply the
+        // profile's tuning. Always re-clamp at the hardware boundary.
+        self.cfg = imported;
+        self.last_rule_key = None;
+        self.pending_rule = None;
+        self.auto_pending = None;
+        let mut problems = Vec::new();
+        let fan_result = match imported_mode {
+            FanMode::Firmware => self.activate_scenario(ScenarioId::Balanced, "导入预设：固件均衡"),
+            mode => self.activate_fan_mode(mode),
+        };
+        if let Err(e) = fan_result {
+            problems.push(format!("散热应用：{e}"));
+        }
+        match self.backend.write_power(&imported_power) {
+            Ok(()) => {
+                self.power = imported_power.clone();
+                self.power_ok = true;
+                self.cfg.power_tuning = imported_power;
+            }
+            Err(e) => problems.push(format!("电源调校：{e}")),
+        }
+        if let Err(e) = self.save_cfg() {
+            problems.push(format!("保存配置：{e}"));
+        }
+        if problems.is_empty() {
+            self.log(
+                LogLevel::Good,
+                format!("预设已导入并应用：{label}。预设不含旧机器的回滚快照"),
+            );
+        } else {
+            self.log(
+                LogLevel::Warn,
+                format!("预设已载入，但部分调校未生效：{}", problems.join("；")),
+            );
+        }
+        self.emit_snapshot();
+    }
+
+    /// Only used by an explicit QuitGracefully. Ordinary WorkerHandle::join
+    /// keeps its non-restoring CLI semantics.
+    fn shutdown_release(&mut self) {
+        if self.owned || self.rollback_captured {
+            self.restore_baseline();
+        } else {
+            if self.cfg.auto_enabled {
+                self.cfg.auto_enabled = false;
+                let _ = self.save_cfg();
+            }
+            self.log(LogLevel::Info, "退出：没有待交还的硬件接管，固件保持原状态");
+        }
+    }
+
     fn apply_power_manual(&mut self, settings: PowerSettings) -> Result<(), String> {
         let p = settings.clamped();
         self.ensure_rollback()?;
@@ -1116,6 +1513,9 @@ impl Agent {
                     self.last_applied.clear();
                     self.failsafe_active = false;
                     self.last_rule_key = None;
+                    self.clear_fan_guard();
+                    self.pending_rule = None;
+                    self.auto_pending = None;
                     self.cfg.auto_enabled = false;
                     self.cfg.fan_mode = FanMode::Firmware;
                     let _ = self.save_cfg();
@@ -1156,6 +1556,9 @@ impl Agent {
                         self.last_applied.clear();
                         self.owned = false;
                         self.last_rule_key = None;
+                        self.clear_fan_guard();
+                        self.pending_rule = None;
+                        self.auto_pending = None;
                         self.log(
                             LogLevel::Good,
                             format!(
@@ -1202,6 +1605,12 @@ impl Agent {
             manual: vec![self.cfg.manual_cpu, self.cfg.manual_gpu],
             telemetry_log: self.cfg.telemetry_log,
             rollback_available: self.rollback_captured,
+            fan_alert: self.fan_alert.clone(),
+            fan_verified: self.fan_verified,
+            auto_pending: self.auto_pending.clone(),
+            close_to_tray: self.cfg.close_to_tray,
+            game_processes: self.cfg.game_processes.clone(),
+            auto_delay_ms: self.cfg.auto_delay_ms,
             notice: None,
         };
         let _ = self.tx.send(Event::Snapshot(Box::new(snap)));
@@ -1466,5 +1875,188 @@ mod tests {
         }
         assert_eq!(rows.last().unwrap()[1], "0x00");
         let _ = RecvTimeoutError::Timeout;
+    }
+
+    #[test]
+    fn automation_debounces_game_launches_and_keeps_manual_choice() {
+        let (mut a, _rx) = make_agent("automation-dwell");
+        a.tick();
+        a.cfg.auto_enabled = true;
+        a.cfg.auto_game = true;
+        a.cfg.auto_battery = true;
+        a.cfg.auto_delay_ms = 45;
+        a.last_system.on_ac = true;
+        a.last_system.foreground_exe = Some("cyberpunk2077.exe".into());
+        a.run_automation();
+        assert!(a.active_scenario.is_none());
+        assert!(a.pending_rule.is_some());
+        assert!(a.auto_pending.is_some());
+
+        // Replacing the foreground game restarts the dwell timer. A quick
+        // alt-tab sequence must not repeatedly reprogram the firmware.
+        a.last_system.foreground_exe = Some("GTA5.exe".into());
+        a.run_automation();
+        assert!(a.active_scenario.is_none());
+        thread::sleep(Duration::from_millis(12));
+        a.run_automation();
+        assert!(a.active_scenario.is_none());
+        assert!(a.pending_rule.is_some());
+
+        // Once the same context has survived the full window, G is applied.
+        if let Some((_, since)) = a.pending_rule.as_mut() {
+            *since = Instant::now() - Duration::from_millis(100);
+        }
+        a.run_automation();
+        assert_eq!(a.active_scenario, Some(ScenarioId::GMode));
+        assert_eq!(a.fan_mode, FanMode::Extreme);
+
+        // A deliberate in-context override is not stolen back on the next tick.
+        a.handle(Command::SetScenario(ScenarioId::Quiet));
+        assert_eq!(a.active_scenario, Some(ScenarioId::Quiet));
+        a.run_automation();
+        assert_eq!(a.active_scenario, Some(ScenarioId::Quiet));
+        assert_ne!(a.fan_mode, FanMode::Extreme);
+
+        // Leaving the game is a new context: it debounces, then returns to
+        // Balanced while on AC, and switches to Saver on battery.
+        a.last_system.foreground_exe = Some("galedeck.exe".into());
+        a.run_automation();
+        assert_eq!(a.active_scenario, Some(ScenarioId::Quiet));
+        if let Some((_, since)) = a.pending_rule.as_mut() {
+            *since = Instant::now() - Duration::from_millis(100);
+        }
+        a.run_automation();
+        assert_eq!(a.active_scenario, Some(ScenarioId::Balanced));
+        a.last_system.on_ac = false;
+        a.run_automation();
+        assert_eq!(a.active_scenario, Some(ScenarioId::Balanced));
+        if let Some((_, since)) = a.pending_rule.as_mut() {
+            *since = Instant::now() - Duration::from_millis(100);
+        }
+        a.run_automation();
+        assert_eq!(a.active_scenario, Some(ScenarioId::Saver));
+    }
+
+    #[test]
+    fn fan_feedback_threshold_scales_with_advertised_ceiling() {
+        assert_eq!(required_fan_rpm(1_500, Some(4_800)), 3_840);
+        assert_eq!(required_fan_rpm(3_700, Some(4_800)), 4_000);
+        // At high RPM there is little headroom: do not invent an impossible rise.
+        assert_eq!(required_fan_rpm(4_500, Some(4_800)), 4_260);
+        // Unknown or implausible ceilings fall back to a measured rise.
+        assert_eq!(required_fan_rpm(1_500, None), 1_800);
+        assert_eq!(required_fan_rpm(1_500, Some(0xFFFF_FFFF)), 1_800);
+    }
+
+    #[test]
+    fn g_feedback_requires_both_fans_and_warns_while_keepalive_continues() {
+        let (mut a, _rx) = make_agent("g-feedback");
+        a.tick();
+        a.activate_fan_mode(FanMode::Extreme).unwrap();
+        let base: Vec<u32> = {
+            let guard = a.fan_guard.as_ref().expect("verification guard");
+            assert_eq!(guard.peak.len(), 2);
+            guard.peak.iter().map(|(_, rpm)| *rpm).collect()
+        };
+        assert!(base.iter().all(|rpm| *rpm < 3500));
+        // The grace period must never report success from the command alone.
+        a.observe_fan_feedback(Instant::now());
+        assert!(!a.fan_verified && a.fan_alert.is_none());
+        let now = Instant::now();
+        a.fan_guard.as_mut().unwrap().started =
+            now - Duration::from_millis(FAN_VERIFY_DELAY_MS + 100);
+        a.last_thermal.fans[0].rpm = Some(base[0] + 100);
+        a.last_thermal.fans[1].rpm = Some(base[1] + 90);
+        a.observe_fan_feedback(now);
+        assert!(!a.fan_verified);
+        let alert = a.fan_alert.clone().expect("stalled fans are surfaced");
+        assert!(
+            alert.contains("CPU 风扇") && alert.contains("GPU 风扇"),
+            "{alert}"
+        );
+        // The warning does not stop the periodic 100% writes.
+        let before = a.last_fan_write.expect("G write timestamp");
+        thread::sleep(Duration::from_millis(2));
+        a.run_extreme_policy();
+        assert_eq!(a.fan_mode, FanMode::Extreme);
+        assert_eq!(a.targets, vec![(50, 100), (51, 100)]);
+        assert!(a.last_fan_write.unwrap() > before);
+        assert!(a.fan_alert.is_some());
+        // Independent RPM increases on both fans clear the warning.
+        let cpu_target = required_fan_rpm(base[0], a.caps.fans[0].max_rpm);
+        let gpu_target = required_fan_rpm(base[1], a.caps.fans[1].max_rpm);
+        a.last_thermal.fans[0].rpm = Some(cpu_target + 80);
+        a.last_thermal.fans[1].rpm = Some(gpu_target + 80);
+        a.observe_fan_feedback(Instant::now());
+        assert!(a.fan_verified && a.fan_alert.is_none());
+        // Leaving G clears the verification state for the next session.
+        a.activate_scenario(ScenarioId::Balanced, "test").unwrap();
+        assert!(!a.fan_verified && a.fan_alert.is_none());
+    }
+
+    #[test]
+    fn presets_roundtrip_without_rollback_and_reject_bad_files() {
+        let paths = temp_paths("preset-io");
+        let out = paths.exports_dir().join("portable.galedeck.ini");
+        paths.ensure().unwrap();
+        let (mut a, _rx) = make_agent("preset-import");
+        a.tick();
+        a.cfg.auto_enabled = true;
+        a.cfg.auto_delay_ms = 1800;
+        a.cfg.close_to_tray = false;
+        a.cfg.fan_mode = FanMode::Manual;
+        a.cfg.manual_cpu = 63;
+        a.cfg.manual_gpu = 71;
+        a.cfg.curve = vec![34, 39, 47, 60, 78, 96];
+        a.cfg.curve_name = "便携测试".into();
+        a.cfg.game_processes.push("MyIndie.exe".into());
+        a.cfg.power_tuning = PowerSettings {
+            boost_ac: 5,
+            boost_dc: 3,
+            epp_ac: 15,
+            epp_dc: 42,
+            max_ac: 88,
+            max_dc: 80,
+        };
+        a.cfg.export_preset(&out).unwrap();
+        let text = fs::read_to_string(&out).unwrap();
+        assert!(text.starts_with("# GaleDeck preset v1\npreset_version=1\n"));
+        assert!(!text.contains("rollback") && !text.contains("profile_id"));
+        let got = Config::import_preset(&out).unwrap();
+        assert_eq!(got.manual_gpu, 71);
+        assert_eq!(got.auto_delay_ms, 1800);
+        assert!(!got.close_to_tray);
+        assert_eq!(got.curve, a.cfg.curve);
+        assert_eq!(got.curve_name, "便携测试");
+        assert!(got.game_processes.iter().any(|g| g == "MyIndie.exe"));
+        assert_eq!(got.power_tuning.epp_dc, 42);
+        assert_eq!(got.power_tuning.max_ac, 88);
+
+        // Importing is applied through the same bounded hardware path.
+        a.activate_scenario(ScenarioId::Balanced, "baseline")
+            .unwrap();
+        a.handle(Command::ImportPreset { path: out.clone() });
+        assert_eq!(a.cfg.manual_cpu, 63);
+        assert_eq!(a.fan_mode, FanMode::Manual);
+        assert_eq!(a.last_thermal.profile_id, CUSTOM_PROFILE);
+        assert_eq!(a.targets, vec![(50, 63), (51, 71)]);
+        assert_eq!(a.power.epp_dc, 42);
+        // Applying imported tuning is an explicit choice in this context;
+        // automation must not immediately overwrite it with Balanced.
+        assert_eq!(a.last_rule_key.as_deref(), Some("AC"));
+        a.run_automation();
+        assert_eq!(a.fan_mode, FanMode::Manual);
+        let saved = Config::load(&a.paths);
+        assert_eq!(saved.manual_gpu, 71);
+        assert_eq!(saved.auto_delay_ms, 1800);
+
+        let not_preset = paths.exports_dir().join("foreign.ini");
+        fs::write(&not_preset, "# another app\nfan_mode=manual\n").unwrap();
+        assert!(Config::import_preset(&not_preset).is_err());
+        let incomplete = paths.exports_dir().join("incomplete.ini");
+        fs::write(&incomplete, text.replace("fan_mode=manual\n", "")).unwrap();
+        assert!(Config::import_preset(&incomplete)
+            .unwrap_err()
+            .contains("缺少字段"));
     }
 }
