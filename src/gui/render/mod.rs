@@ -49,6 +49,17 @@ impl App {
             Page::Diagnostics => diagnostics::render(self, c, area),
             Page::Rules => rules::render(self, c, area),
         }
+        let enter = self.page_enter_progress();
+        if enter < 1.0 {
+            let veil_alpha = ((1.0 - enter) * 255.0).round() as u8;
+            c.fill_rect(
+                SIDEBAR_W,
+                TITLE_H,
+                (self.canvas_w as f32 - SIDEBAR_W).max(1.0),
+                (self.canvas_h as f32 - TITLE_H).max(1.0),
+                a(BG, veil_alpha),
+            );
+        }
         self.draw_window_controls(c);
         self.draw_toast(c);
     }
@@ -412,15 +423,35 @@ impl App {
         let h = 44.0;
         let active = self.page == page;
         let hovered = self.hover == Some(Hit::Nav(page));
+        let active_enter = if active {
+            self.page_enter_progress()
+        } else {
+            1.0
+        };
         if active {
-            c.fill_round(x, y, w, h, 6.0, a(LIME, 30));
-            c.stroke_round(x + 0.5, y + 0.5, w - 1.0, h - 1.0, 6.0, a(LIME, 95), 1.0);
-            c.fill_round(x, y + 11.0, 3.0, h - 22.0, 1.5, LIME);
+            c.fill_round(x, y, w, h, 6.0, a(LIME, (30.0 * active_enter) as u8));
+            c.stroke_round(
+                x + 0.5,
+                y + 0.5,
+                w - 1.0,
+                h - 1.0,
+                6.0,
+                a(LIME, (95.0 * active_enter) as u8),
+                1.0,
+            );
+            c.fill_round(
+                x,
+                y + 11.0,
+                3.0,
+                h - 22.0,
+                1.5,
+                a(LIME, (255.0 * active_enter) as u8),
+            );
         } else if hovered {
             c.fill_round(x, y, w, h, 6.0, PANEL);
         }
         let fg = if active {
-            LIME
+            a(LIME, (255.0 * active_enter) as u8)
         } else if hovered {
             TEXT
         } else {
@@ -433,7 +464,7 @@ impl App {
             y + 7.0,
             14.0,
             if active {
-                TEXT
+                a(TEXT, (255.0 * active_enter) as u8)
             } else if hovered {
                 TEXT
             } else {
@@ -448,7 +479,11 @@ impl App {
             x + 50.0,
             y + 26.0,
             8.0,
-            if active { a(LIME, 190) } else { DIM },
+            if active {
+                a(LIME, (190.0 * active_enter) as u8)
+            } else {
+                DIM
+            },
             false,
             NUM,
             LEFT,
@@ -470,15 +505,40 @@ impl App {
             LogLevel::Action => CYAN,
             LogLevel::Info => BLUE,
         };
+        let enter = self.toast_enter_progress();
         let max_w = (self.canvas_w as f32 - SIDEBAR_W - 80.0).min(720.0);
         let tw = c.measure(&msg, 12.5, false, SANS).min(max_w - 58.0);
         let w = tw + 58.0;
         let x = SIDEBAR_W + (self.canvas_w as f32 - SIDEBAR_W - w) / 2.0;
         let y = self.canvas_h as f32 - 66.0;
-        c.fill_round(x, y, w, 42.0, 13.0, rgb(20, 25, 30));
-        c.stroke_round(x + 0.5, y + 0.5, w - 1.0, 41.0, 13.0, a(accent, 130), 1.0);
-        c.fill_circle(x + 22.0, y + 21.0, 4.0, accent);
-        c.text(&msg, x + 36.0, y + 11.0, 12.5, TEXT, false, SANS, LEFT);
+        c.fill_round(
+            x,
+            y,
+            w,
+            42.0,
+            13.0,
+            a(rgb(20, 25, 30), (255.0 * enter) as u8),
+        );
+        c.stroke_round(
+            x + 0.5,
+            y + 0.5,
+            w - 1.0,
+            41.0,
+            13.0,
+            a(accent, (130.0 * enter) as u8),
+            1.0,
+        );
+        c.fill_circle(x + 22.0, y + 21.0, 4.0, a(accent, (255.0 * enter) as u8));
+        c.text(
+            &msg,
+            x + 36.0,
+            y + 11.0,
+            12.5,
+            a(TEXT, (255.0 * enter) as u8),
+            false,
+            SANS,
+            LEFT,
+        );
     }
 }
 

@@ -33,6 +33,8 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 pub const SIDEBAR_W: f32 = 242.0;
 pub const TITLE_H: f32 = 62.0;
 pub const GAMES_PER_PAGE: usize = 10;
+pub const PAGE_TRANSITION_MS: u64 = 220;
+pub const TOAST_TRANSITION_MS: u64 = 160;
 const APP_ICON_RESOURCE: usize = 1;
 
 /// Load a size-matched frame from the embedded RT_GROUP_ICON. The returned
@@ -176,9 +178,43 @@ pub(crate) fn log_matches_filter(filter: u8, level: LogLevel) -> bool {
     }
 }
 
+pub(crate) fn ease_out_cubic(t: f32) -> f32 {
+    let inverse = 1.0 - t.clamp(0.0, 1.0);
+    1.0 - inverse * inverse * inverse
+}
+
+/// Shared entrance curve for short UI transitions. Reduced-motion and
+/// zero-duration callers land directly in the final state.
+pub(crate) fn transition_progress(elapsed_ms: u128, duration_ms: u64, reduced_motion: bool) -> f32 {
+    if reduced_motion || duration_ms == 0 || elapsed_ms >= duration_ms as u128 {
+        return 1.0;
+    }
+    ease_out_cubic(elapsed_ms as f32 / duration_ms as f32)
+}
+
+fn reduced_motion_preferred() -> bool {
+    if matches!(
+        std::env::var("GALEDECK_REDUCED_MOTION").as_deref(),
+        Ok("1" | "true" | "TRUE" | "yes")
+    ) {
+        return true;
+    }
+    let mut enabled = windows::core::BOOL(1);
+    unsafe {
+        SystemParametersInfoW(
+            SPI_GETCLIENTAREAANIMATION,
+            0,
+            Some(&mut enabled as *mut _ as *mut c_void),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+        .is_ok()
+            && !enabled.as_bool()
+    }
+}
+
 #[cfg(test)]
 mod log_filter_tests {
-    use super::log_matches_filter;
+    use super::{ease_out_cubic, log_matches_filter, transition_progress};
     use crate::domain::LogLevel;
 
     #[test]
@@ -205,6 +241,20 @@ mod log_filter_tests {
             }
         }
     }
+
+    #[test]
+    fn transition_starts_slowly_and_ends_at_one() {
+        assert_eq!(transition_progress(0, 220, false), 0.0);
+        assert!(ease_out_cubic(0.5) > 0.5);
+        assert_eq!(transition_progress(220, 220, false), 1.0);
+        assert_eq!(transition_progress(500, 220, false), 1.0);
+    }
+
+    #[test]
+    fn reduced_motion_and_zero_duration_finish_immediately() {
+        assert_eq!(transition_progress(0, 220, true), 1.0);
+        assert_eq!(transition_progress(10, 0, false), 1.0);
+    }
 }
 
 pub struct App {
@@ -217,6 +267,8 @@ pub struct App {
     /// Physical pixels per logical layout unit (Windows DPI / 96).
     pub(crate) scale: f32,
     pub(crate) page: Page,
+    pub(crate) page_entered_at: Instant,
+    pub(crate) motion_reduced: bool,
     pub(crate) snap: Snapshot,
     pub(crate) history: VecDeque<HistoryPoint>,
     pub(crate) logs: VecDeque<LogEntry>,
@@ -282,6 +334,8 @@ impl App {
             canvas_h: 0,
             scale: 1.0,
             page,
+            page_entered_at: Instant::now(),
+            motion_reduced: reduced_motion_preferred(),
             snap: placeholder_snapshot(),
             history: VecDeque::new(),
             logs: VecDeque::new(),
@@ -358,6 +412,40 @@ impl App {
         unsafe {
             let _ = InvalidateRect(Some(self.hwnd), None, false);
         }
+    }
+
+    fn set_page(&mut self, page: Page) -> bool {
+        let changed = self.page != page;
+        self.page = page;
+        if changed {
+            self.page_entered_at = Instant::now();
+        }
+        changed
+    }
+
+    pub(crate) fn page_enter_progress(&self) -> f32 {
+        transition_progress(
+            self.page_entered_at.elapsed().as_millis(),
+            PAGE_TRANSITION_MS,
+            self.motion_reduced,
+        )
+    }
+
+    pub(crate) fn toast_enter_progress(&self) -> f32 {
+        self.toast
+            .as_ref()
+            .map(|(_, at, _)| {
+                transition_progress(
+                    at.elapsed().as_millis(),
+                    TOAST_TRANSITION_MS,
+                    self.motion_reduced,
+                )
+            })
+            .unwrap_or(1.0)
+    }
+
+    fn animation_active(&self) -> bool {
+        self.page_enter_progress() < 1.0 || self.toast_enter_progress() < 1.0
     }
 
     // ---------- shell integration ----------
@@ -724,7 +812,7 @@ impl App {
         }
         match hit {
             Hit::Nav(page) => {
-                self.page = page;
+                self.set_page(page);
                 self.log_scroll = 0;
                 self.drag = None;
                 self.invalidate();
@@ -1264,12 +1352,24 @@ impl App {
                 }
                 match key {
                     0x74 => self.send(Command::Refresh),
-                    0x31 => self.page = Page::Dashboard,
-                    0x32 => self.page = Page::Cooling,
-                    0x33 => self.page = Page::Scenarios,
-                    0x34 => self.page = Page::Tuning,
-                    0x35 => self.page = Page::Diagnostics,
-                    0x36 => self.page = Page::Rules,
+                    0x31 => {
+                        self.set_page(Page::Dashboard);
+                    }
+                    0x32 => {
+                        self.set_page(Page::Cooling);
+                    }
+                    0x33 => {
+                        self.set_page(Page::Scenarios);
+                    }
+                    0x34 => {
+                        self.set_page(Page::Tuning);
+                    }
+                    0x35 => {
+                        self.set_page(Page::Diagnostics);
+                    }
+                    0x36 => {
+                        self.set_page(Page::Rules);
+                    }
                     0x1B => {
                         self.drag = None;
                         self.hover = None;
@@ -1448,6 +1548,9 @@ impl App {
                 }
                 self.request_quit();
             }
+        }
+        if self.animation_active() {
+            self.invalidate();
         }
     }
 

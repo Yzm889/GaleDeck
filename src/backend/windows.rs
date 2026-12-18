@@ -29,9 +29,9 @@ const PERFBOOSTMODE: GUID = GUID::from_u128(0xbe337238_0d82_4146_a960_4f3749d470
 const PERFEPP: GUID = GUID::from_u128(0x36687f9e_e3a5_4dbf_b1dc_15eb381c6863);
 const PROCTHROTTLEMAX: GUID = GUID::from_u128(0xbc5038f7_23e0_4960_96da_33abaf5935ec);
 
-/// The first ACPI WMI read can transiently lose to Dell/AWCC components while
-/// they initialize or release the provider. Only classify read-probe failures;
-/// write commands must never be retried automatically.
+/// The first ACPI WMI reads can transiently lose to Dell/AWCC components while
+/// they initialize or release the provider. Only classify read/startup
+/// failures; write commands must never be retried automatically.
 fn transient_awcc_probe_error(error: &str) -> bool {
     let lower = error.to_ascii_lowercase();
     [
@@ -45,16 +45,40 @@ fn transient_awcc_probe_error(error: &str) -> bool {
     .any(|needle| lower.contains(needle))
 }
 
-fn retry_awcc_startup_probe(
-    mut read: impl FnMut() -> Result<u32, String>,
+/// A denied method call can leave the managed WMI object or its PowerShell
+/// bridge in a bad state. Startup recovery therefore recreates the whole
+/// bridge, and also retries a bridge that exited during initialization.
+fn transient_awcc_startup_error(error: &str) -> bool {
+    if transient_awcc_probe_error(error) {
+        return true;
+    }
+    let lower = error.to_ascii_lowercase();
+    [
+        "awcc wmi 桥接进程已退出",
+        "awcc wmi 桥接初始化失败",
+        "读取 awcc 桥接失败",
+        "写入 awcc 桥接失败",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
+fn retry_awcc_startup<T>(
+    mut connect: impl FnMut() -> Result<T, String>,
     mut sleep: impl FnMut(Duration),
-) -> Result<u32, String> {
-    const RETRY_DELAYS: [Duration; 2] = [Duration::from_millis(200), Duration::from_millis(500)];
+) -> Result<T, String> {
+    const RETRY_DELAYS: [Duration; 5] = [
+        Duration::from_millis(300),
+        Duration::from_millis(700),
+        Duration::from_secs(1),
+        Duration::from_secs(2),
+        Duration::from_secs(3),
+    ];
     let mut retries = 0;
     loop {
-        match read() {
-            Ok(info) => return Ok(info),
-            Err(error) if retries < RETRY_DELAYS.len() && transient_awcc_probe_error(&error) => {
+        match connect() {
+            Ok(value) => return Ok(value),
+            Err(error) if retries < RETRY_DELAYS.len() && transient_awcc_startup_error(&error) => {
                 sleep(RETRY_DELAYS[retries]);
                 retries += 1;
             }
@@ -65,7 +89,7 @@ fn retry_awcc_startup_probe(
 
 #[cfg(test)]
 mod awcc_probe_tests {
-    use super::{retry_awcc_startup_probe, transient_awcc_probe_error};
+    use super::{retry_awcc_startup, transient_awcc_probe_error, transient_awcc_startup_error};
     use std::time::Duration;
 
     #[test]
@@ -82,10 +106,20 @@ mod awcc_probe_tests {
     }
 
     #[test]
-    fn startup_probe_retries_twice_then_returns_the_successful_read() {
+    fn dead_or_unreadable_startup_bridge_is_retryable() {
+        assert!(transient_awcc_startup_error("AWCC WMI 桥接进程已退出"));
+        assert!(transient_awcc_startup_error(
+            "读取 AWCC 桥接失败：broken pipe"
+        ));
+        assert!(!transient_awcc_startup_error("AWCC 资源枚举不完整"));
+        assert!(!transient_awcc_startup_error("AWCC 返回了异常的能力描述"));
+    }
+
+    #[test]
+    fn startup_retry_rebuilds_until_the_successful_connection() {
         let mut attempts = 0;
         let mut delays = Vec::new();
-        let value = retry_awcc_startup_probe(
+        let value = retry_awcc_startup(
             || {
                 attempts += 1;
                 if attempts < 3 {
@@ -96,20 +130,38 @@ mod awcc_probe_tests {
             },
             |delay| delays.push(delay),
         )
-        .expect("third read succeeds");
+        .expect("third connection succeeds");
         assert_eq!(value, 0x0400_0202);
         assert_eq!(attempts, 3);
         assert_eq!(
             delays,
-            [Duration::from_millis(200), Duration::from_millis(500)]
+            [Duration::from_millis(300), Duration::from_millis(700)]
         );
     }
 
     #[test]
-    fn startup_probe_does_not_retry_unrelated_errors() {
+    fn startup_retry_recreates_a_dead_bridge() {
         let mut attempts = 0;
-        let error = retry_awcc_startup_probe(
+        retry_awcc_startup(
             || {
+                attempts += 1;
+                if attempts < 2 {
+                    Err("AWCC WMI 桥接进程已退出".into())
+                } else {
+                    Ok(())
+                }
+            },
+            |_| {},
+        )
+        .expect("a fresh bridge succeeds");
+        assert_eq!(attempts, 2);
+    }
+
+    #[test]
+    fn startup_does_not_retry_unrelated_errors() {
+        let mut attempts = 0;
+        let error = retry_awcc_startup(
+            || -> Result<(), String> {
                 attempts += 1;
                 Err("AWCC 资源枚举不完整".into())
             },
@@ -130,13 +182,10 @@ struct WmiAwcc {
 
 impl WmiAwcc {
     fn read_startup_info(&mut self) -> Result<u32, String> {
-        retry_awcc_startup_probe(
-            || self.call_raw("Thermal_Information", 0x02),
-            |delay| std::thread::sleep(delay),
-        )
+        self.call_raw("Thermal_Information", 0x02)
     }
 
-    fn connect() -> Result<Self, String> {
+    fn connect_once() -> Result<Self, String> {
         let bridge = AwccBridge::connect()?;
         let mut this = Self {
             bridge,
@@ -193,6 +242,10 @@ impl WmiAwcc {
             this.fan_sensor_map.push((fan_id as u8, linked));
         }
         Ok(this)
+    }
+
+    fn connect() -> Result<Self, String> {
+        retry_awcc_startup(Self::connect_once, std::thread::sleep)
     }
 
     fn call_raw(&mut self, method: &str, arg2: u32) -> Result<u32, String> {
