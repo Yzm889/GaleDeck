@@ -1,4 +1,4 @@
-//! The single-owner worker thread: all hardware writes, telemetry sampling,
+﻿//! The single-owner worker thread: all hardware writes, telemetry sampling,
 //! automation, rollback and CSV logging live here, never in the UI thread.
 
 use crate::backend::{compute_fan_targets, write_fan_group, Backend};
@@ -66,6 +66,12 @@ pub enum Command {
     },
     SetPowerLink(bool),
     ApplyPower(PowerSettings),
+    /// Enable/disable NVIDIA driver clock offsets and optionally change them.
+    ApplyGpuTuning {
+        enabled: bool,
+        core_mhz: i32,
+        mem_mhz: i32,
+    },
     SetTelemetry(bool),
     SetCloseToTray(bool),
     SetAutoDelay(u64),
@@ -224,6 +230,9 @@ struct Agent {
     history: VecDeque<HistoryPoint>,
     csv_day: String,
     csv_failed_logged: bool,
+    gpu: GpuTuning,
+    /// Original driver offsets, captured at startup for rollback.
+    gpu_base: GpuOffsets,
 }
 
 impl Agent {
@@ -245,7 +254,56 @@ impl Agent {
                 (ScenarioId::Balanced.power().unwrap_or_default(), false)
             }
         };
-        let rollback_captured = Rollback::load(&paths).is_some();
+        let existing_rb = Rollback::load(&paths);
+        let rollback_captured = existing_rb.is_some();
+        let captured_gpu_base =
+            existing_rb
+                .as_ref()
+                .filter(|rb| rb.gpu_valid)
+                .map(|rb| GpuOffsets {
+                    core_mhz: rb.gpu_core_offset_mhz,
+                    mem_mhz: rb.gpu_mem_offset_mhz,
+                });
+        let (current_gpu, gpu) = match backend.read_gpu_offsets() {
+            Ok(offsets) => (
+                offsets,
+                GpuTuning {
+                    supported: true,
+                    current: offsets,
+                    enabled: cfg.gpu_tuning,
+                    applied: captured_gpu_base.is_some_and(|base| base != offsets),
+                    requested: GpuOffsets {
+                        core_mhz: cfg.gpu_core_mhz,
+                        mem_mhz: cfg.gpu_mem_mhz,
+                    },
+                    error: None,
+                },
+            ),
+            Err(error) => (
+                GpuOffsets::default(),
+                GpuTuning {
+                    supported: false,
+                    enabled: cfg.gpu_tuning,
+                    requested: GpuOffsets {
+                        core_mhz: cfg.gpu_core_mhz,
+                        mem_mhz: cfg.gpu_mem_mhz,
+                    },
+                    error: Some(error),
+                    ..GpuTuning::default()
+                },
+            ),
+        };
+        let gpu_base = captured_gpu_base.unwrap_or(current_gpu);
+        // v0.3 rollback journals predate GPU tuning. Upgrade them in place
+        // before any offset can change; the current driver state is original.
+        if let Some(mut rb) = existing_rb {
+            if !rb.gpu_valid && gpu.supported {
+                rb.gpu_valid = true;
+                rb.gpu_core_offset_mhz = current_gpu.core_mhz;
+                rb.gpu_mem_offset_mhz = current_gpu.mem_mhz;
+                let _ = rb.save(&paths);
+            }
+        }
         Ok(Self {
             backend,
             caps,
@@ -279,6 +337,8 @@ impl Agent {
             history: VecDeque::with_capacity(HISTORY_CAP),
             csv_day: String::new(),
             csv_failed_logged: false,
+            gpu,
+            gpu_base,
         })
     }
 
@@ -410,6 +470,15 @@ impl Agent {
                 Ok(()) => {}
                 Err(e) => self.log(LogLevel::Error, e),
             },
+            Command::ApplyGpuTuning {
+                enabled,
+                core_mhz,
+                mem_mhz,
+            } => {
+                if let Err(e) = self.apply_gpu_tuning(enabled, core_mhz, mem_mhz) {
+                    self.log(LogLevel::Error, e);
+                }
+            }
             Command::SetTelemetry(on) => {
                 self.cfg.telemetry_log = on;
                 if let Err(e) = self.save_cfg() {
@@ -539,21 +608,118 @@ impl Agent {
             fan_boost,
             power: self.power.clone(),
             power_valid: self.power_ok,
+            gpu_valid: self.gpu.supported,
+            gpu_core_offset_mhz: self.gpu_base.core_mhz,
+            gpu_mem_offset_mhz: self.gpu_base.mem_mhz,
         };
         rb.save(&self.paths)?;
         self.rollback_captured = true;
         self.log(
             LogLevel::Action,
             format!(
-                "接管前快照已保存：AWCC 配置 0x{:02X}，电源策略{}",
+                "接管前快照已保存：AWCC 配置 0x{:02X}，电源策略{}，GPU {}",
                 original_profile,
                 if self.power_ok {
                     "已记录"
                 } else {
                     "不可读，恢复时将跳过"
+                },
+                if self.gpu.supported {
+                    "驱动偏移已记录"
+                } else {
+                    "未检测到可调频设备"
                 }
             ),
         );
+        Ok(())
+    }
+
+    /// Apply offsets through the vendor driver and persist only after exact
+    /// readback. G mode calls this automatically; the tuning page and CLI may
+    /// also call it explicitly.
+    fn apply_gpu_tuning(
+        &mut self,
+        enabled: bool,
+        core_mhz: i32,
+        mem_mhz: i32,
+    ) -> Result<(), String> {
+        if !self.gpu.supported {
+            return Err(format!(
+                "GPU 驱动调频不可用：{}",
+                self.gpu
+                    .error
+                    .as_deref()
+                    .unwrap_or("未检测到支持的 NVIDIA 设备")
+            ));
+        }
+        if !enabled {
+            self.cfg.gpu_tuning = false;
+            self.gpu.enabled = false;
+            match self.release_gpu_offsets() {
+                Ok(()) => {
+                    self.save_cfg()?;
+                    self.log(LogLevel::Info, "GPU 驱动调频已关闭，核心与显存偏移已还原");
+                    return Ok(());
+                }
+                Err(error) => {
+                    self.cfg.gpu_tuning = true;
+                    self.gpu.enabled = true;
+                    self.gpu.error = Some(error.clone());
+                    return Err(format!("关闭 GPU 调频时恢复偏移失败：{error}"));
+                }
+            }
+        }
+        if !(GPU_CORE_MIN_MHZ..=GPU_CORE_MAX_MHZ).contains(&core_mhz)
+            || !(GPU_MEM_MIN_MHZ..=GPU_MEM_MAX_MHZ).contains(&mem_mhz)
+        {
+            return Err(format!(
+                "GPU 偏移超出范围：核心 {GPU_CORE_MIN_MHZ}..={GPU_CORE_MAX_MHZ} MHz，显存 {GPU_MEM_MIN_MHZ}..={GPU_MEM_MAX_MHZ} MHz"
+            ));
+        }
+        let desired = GpuOffsets { core_mhz, mem_mhz };
+        self.ensure_rollback()?;
+        match self.backend.write_gpu_offsets(desired) {
+            Ok(()) => {
+                self.gpu.current = desired;
+                self.gpu.requested = desired;
+                self.gpu.enabled = true;
+                self.gpu.applied = true;
+                self.gpu.error = None;
+                self.cfg.gpu_tuning = true;
+                self.cfg.gpu_core_mhz = core_mhz;
+                self.cfg.gpu_mem_mhz = mem_mhz;
+                self.owned = true;
+                self.save_cfg()?;
+                self.log(
+                    LogLevel::Good,
+                    format!(
+                        "GPU 驱动调频已生效（回读确认）：核心 {core_mhz:+} MHz · 显存 {mem_mhz:+} MHz"
+                    ),
+                );
+                Ok(())
+            }
+            Err(error) => {
+                self.gpu.error = Some(error.clone());
+                Err(format!("GPU 驱动调频未生效：{error}"))
+            }
+        }
+    }
+
+    /// Restore the original driver offsets. Keeps the user's saved G-mode
+    /// preference so the next G session can re-apply it.
+    fn release_gpu_offsets(&mut self) -> Result<(), String> {
+        if !self.gpu.supported {
+            return Ok(());
+        }
+        if self.gpu.current == self.gpu_base && !self.gpu.applied {
+            return Ok(());
+        }
+        self.backend
+            .write_gpu_offsets(self.gpu_base)
+            .map_err(|e| format!("恢复 GPU 原始偏移失败：{e}"))?;
+        self.gpu.current = self.gpu_base;
+        self.gpu.applied = false;
+        self.gpu.error = None;
         Ok(())
     }
 
@@ -619,13 +785,40 @@ impl Agent {
                 }
             }
         }
+        let mut gpu_note = "";
+        if extreme && self.cfg.gpu_tuning {
+            let (core, mem) = (self.cfg.gpu_core_mhz, self.cfg.gpu_mem_mhz);
+            match self.apply_gpu_tuning(true, core, mem) {
+                Ok(()) => gpu_note = "；NVIDIA 驱动偏移已应用并回读",
+                Err(error) => {
+                    self.log(LogLevel::Warn, format!("G 极速的 GPU 调频未生效：{error}"));
+                    gpu_note = "；GPU 调频未生效，请查看日志";
+                }
+            }
+        } else if !extreme {
+            let was_applied = self.gpu.applied;
+            match self.release_gpu_offsets() {
+                Ok(()) if was_applied => {
+                    gpu_note = "；GPU 偏移已还原";
+                    self.log(LogLevel::Info, "已退出 G 极速：NVIDIA 核心与显存偏移已还原");
+                }
+                Ok(()) => {}
+                Err(error) => {
+                    self.log(
+                        LogLevel::Warn,
+                        format!("退出 G 极速时还原 GPU 偏移失败：{error}"),
+                    );
+                    gpu_note = "；GPU 偏移还原失败";
+                }
+            }
+        }
         if let Err(e) = self.save_cfg() {
             self.log(LogLevel::Warn, e);
         }
         self.log(
             LogLevel::Good,
             format!(
-                "{reason} → {}：AWCC 0x{profile:02X}，{}{}",
+                "{reason} → {}：AWCC 0x{profile:02X}，{}{}{}",
                 id.name(),
                 if extreme {
                     "Custom 双风扇 100% 周期保活"
@@ -640,7 +833,8 @@ impl Agent {
                     }
                 } else {
                     "；Windows 电源保持原样"
-                }
+                },
+                gpu_note
             ),
         );
         if let Some(e) = power_err {
@@ -685,6 +879,21 @@ impl Agent {
             return self.activate_scenario(target, "恢复固件托管");
         }
         self.ensure_rollback()?;
+        if self.active_scenario == Some(ScenarioId::GMode) {
+            let was_applied = self.gpu.applied;
+            match self.release_gpu_offsets() {
+                Ok(()) if was_applied => {
+                    self.log(LogLevel::Info, "已离开 G 极速：NVIDIA 核心与显存偏移已还原");
+                }
+                Ok(()) => {}
+                Err(error) => {
+                    self.log(
+                        LogLevel::Warn,
+                        format!("离开 G 极速时还原 GPU 偏移失败：{error}"),
+                    );
+                }
+            }
+        }
         if let Err(e) = self.backend.set_profile(CUSTOM_PROFILE) {
             return Err(format!("切换到 AWCC Custom 失败：{e}"));
         }
@@ -754,6 +963,12 @@ impl Agent {
 
     fn fallback_firmware(&mut self, reason: &str) {
         let _ = self.backend.set_profile(self.caps.balanced_profile);
+        if let Err(error) = self.release_gpu_offsets() {
+            self.log(
+                LogLevel::Error,
+                format!("安全回退时还原 GPU 偏移失败，请执行恢复：{error}"),
+            );
+        }
         self.fan_mode = FanMode::Firmware;
         self.active_scenario = Some(ScenarioId::Balanced);
         self.last_thermal.profile_id = self.caps.balanced_profile;
@@ -1503,6 +1718,23 @@ impl Agent {
                         self.power_ok = true;
                     }
                 }
+                if rb.gpu_valid {
+                    let original = GpuOffsets {
+                        core_mhz: rb.gpu_core_offset_mhz,
+                        mem_mhz: rb.gpu_mem_offset_mhz,
+                    };
+                    match self.backend.write_gpu_offsets(original) {
+                        Ok(()) => {
+                            self.gpu.current = original;
+                            self.gpu.applied = false;
+                            self.gpu.error = None;
+                        }
+                        Err(e) => {
+                            ok = false;
+                            self.log(LogLevel::Error, format!("恢复 GPU 驱动偏移失败：{e}"));
+                        }
+                    }
+                }
                 if ok {
                     Rollback::remove(&self.paths);
                     self.rollback_captured = false;
@@ -1524,11 +1756,19 @@ impl Agent {
                         format!(
                             "已恢复接管前状态：AWCC 0x{:02X}{}；自动切换已暂停",
                             rb.profile_id,
-                            if rb.power_valid {
-                                "，Windows 电源策略已还原"
-                            } else {
-                                "，电源策略未改动"
-                            }
+                            format!(
+                                "{}，{}",
+                                if rb.power_valid {
+                                    "，Windows 电源策略已还原"
+                                } else {
+                                    "，电源策略未改动"
+                                },
+                                if rb.gpu_valid {
+                                    "GPU 偏移已还原"
+                                } else {
+                                    "GPU 偏移未改动"
+                                }
+                            )
                         ),
                     );
                 } else {
@@ -1611,6 +1851,7 @@ impl Agent {
             close_to_tray: self.cfg.close_to_tray,
             game_processes: self.cfg.game_processes.clone(),
             auto_delay_ms: self.cfg.auto_delay_ms,
+            gpu: self.gpu.clone(),
             notice: None,
         };
         let _ = self.tx.send(Event::Snapshot(Box::new(snap)));
@@ -2058,5 +2299,76 @@ mod tests {
         assert!(Config::import_preset(&incomplete)
             .unwrap_err()
             .contains("缺少字段"));
+    }
+
+    #[test]
+    fn gpu_offsets_follow_g_mode_manual_apply_and_graceful_rollback() {
+        let (mut a, _rx) = make_agent("gpu-offsets");
+        a.tick();
+        a.activate_scenario(ScenarioId::GMode, "test").unwrap();
+        assert!(a.gpu.supported && a.gpu.applied);
+        assert_eq!(
+            a.gpu.current,
+            GpuOffsets {
+                core_mhz: GPU_DEFAULT_CORE_MHZ,
+                mem_mhz: GPU_DEFAULT_MEM_MHZ
+            }
+        );
+        assert_eq!(a.backend.read_gpu_offsets().unwrap(), a.gpu.current);
+        let rb = Rollback::load(&a.paths).unwrap();
+        assert!(rb.gpu_valid);
+        assert_eq!(rb.gpu_core_offset_mhz, 0);
+        assert_eq!(rb.gpu_mem_offset_mhz, 0);
+
+        // Non-G scenarios restore the original driver offsets.
+        a.activate_scenario(ScenarioId::Balanced, "test").unwrap();
+        assert!(!a.gpu.applied);
+        assert_eq!(a.backend.read_gpu_offsets().unwrap(), GpuOffsets::default());
+
+        // Manual tuning is immediate, bounded, persisted and read back.
+        a.handle(Command::ApplyGpuTuning {
+            enabled: true,
+            core_mhz: 80,
+            mem_mhz: -100,
+        });
+        assert!(a.gpu.applied);
+        assert_eq!(
+            a.gpu.current,
+            GpuOffsets {
+                core_mhz: 80,
+                mem_mhz: -100
+            }
+        );
+        assert_eq!(Config::load(&a.paths).gpu_core_mhz, 80);
+        a.handle(Command::ApplyGpuTuning {
+            enabled: true,
+            core_mhz: 9999,
+            mem_mhz: 0,
+        });
+        assert_eq!(
+            a.gpu.current,
+            GpuOffsets {
+                core_mhz: 80,
+                mem_mhz: -100
+            }
+        );
+
+        // Graceful GUI exit hands the driver offsets back.
+        a.shutdown_release();
+        assert!(!a.gpu.applied);
+        assert_eq!(a.backend.read_gpu_offsets().unwrap(), GpuOffsets::default());
+        assert!(Rollback::load(&a.paths).is_none());
+
+        // Disabling GPU tuning leaves G cooling intact but restores offsets.
+        a.activate_scenario(ScenarioId::GMode, "test").unwrap();
+        assert!(a.gpu.applied);
+        a.handle(Command::ApplyGpuTuning {
+            enabled: false,
+            core_mhz: 120,
+            mem_mhz: 300,
+        });
+        assert!(!a.cfg.gpu_tuning && !a.gpu.applied);
+        assert_eq!(a.fan_mode, FanMode::Extreme);
+        assert_eq!(a.backend.read_gpu_offsets().unwrap(), GpuOffsets::default());
     }
 }

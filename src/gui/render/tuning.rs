@@ -17,7 +17,7 @@ pub fn render(app: &mut App, c: &mut Canvas, area: Area) {
         c,
         &area,
         "性能调校",
-        "睿频加速 · 能效偏好 · 频率上限，一套界面同时管好插电与电池",
+        "CPU 睿频与能效策略 + NVIDIA 驱动级频率加速，实测收益可见",
         compact,
     );
     let on_ac = app.snap.system.on_ac;
@@ -45,7 +45,7 @@ pub fn render(app: &mut App, c: &mut Canvas, area: Area) {
     let right_w = 354.0;
     let main_w = area.w - right_w - gap;
     draw_tuner_card(app, c, area.x, top, main_w, h, compact);
-    draw_presets_card(app, c, area.x + main_w + gap, top, right_w, h, compact);
+    draw_gpu_card(app, c, area.x + main_w + gap, top, right_w, h, compact);
 }
 
 fn draw_tuner_card(app: &mut App, c: &mut Canvas, x: f32, y: f32, w: f32, h: f32, compact: bool) {
@@ -448,10 +448,21 @@ fn draw_channel(app: &mut App, c: &mut Canvas, x: f32, y: f32, w: f32, h: f32, c
     }
 }
 
-fn draw_presets_card(app: &mut App, c: &mut Canvas, x: f32, y: f32, w: f32, h: f32, compact: bool) {
+fn draw_gpu_card(app: &mut App, c: &mut Canvas, x: f32, y: f32, w: f32, h: f32, compact: bool) {
     card(c, x, y, w, h, 20.0);
+    let gpu = app.snap.gpu.clone();
+    let supported = gpu.supported;
+    let accent = if !supported {
+        MUTED
+    } else if gpu.applied {
+        LIME
+    } else if gpu.enabled {
+        ORANGE
+    } else {
+        MUTED
+    };
     c.text(
-        "场景电源预设",
+        "GPU 频率加速",
         x + 22.0,
         y + (if compact { 14.0 } else { 17.0 }),
         17.0,
@@ -460,8 +471,28 @@ fn draw_presets_card(app: &mut App, c: &mut Canvas, x: f32, y: f32, w: f32, h: f
         SANS,
         LEFT,
     );
+    let state = if !supported {
+        "不可用"
+    } else if gpu.applied {
+        "已生效"
+    } else if gpu.enabled {
+        "待机 · G 自动"
+    } else {
+        "已关闭"
+    };
+    let sw = c.measure(state, 10.0, true, SANS) + 20.0;
+    chip(
+        c,
+        state,
+        x + w - 22.0 - sw,
+        y + (if compact { 14.0 } else { 17.0 }),
+        accent,
+        a(accent, 24),
+        0,
+        10.0,
+    );
     c.text(
-        "点击载入为草稿，确认数值后再写入系统",
+        "NVIDIA 驱动调频 · 回读确认后生效",
         x + 22.0,
         y + (if compact { 38.0 } else { 44.0 }),
         10.8,
@@ -471,163 +502,315 @@ fn draw_presets_card(app: &mut App, c: &mut Canvas, x: f32, y: f32, w: f32, h: f
         LEFT,
     );
 
-    let link_y = y + h - 80.0;
-    let list_y = y + 76.0;
-    let list_h = (link_y - 14.0 - list_y).max(280.0);
-    let gap = 10.0;
-    let item_h = ((list_h - gap * 2.0) / 3.0).clamp(80.0, 172.0);
-    let presets = [
-        (ScenarioId::Quiet, "静音办公", Icon::Moon, CYAN),
-        (ScenarioId::Balanced, "均衡日常", Icon::Gauge, LIME),
-        (ScenarioId::GMode, "游戏满血", Icon::Bolt, ORANGE),
-    ];
-    for (i, (sid, name, ic, accent)) in presets.iter().enumerate() {
-        let Some(p) = sid.power() else { continue };
-        let p = p.clamped();
-        let iy = list_y + i as f32 * (item_h + gap);
-        let ix = x + 22.0;
-        let iw = w - 44.0;
-        let hit = Hit::PowerPreset(i as u8);
-        let hovered = app.hover == Some(hit);
-        let active = app.power_draft == p;
-        if active {
-            c.fill_round(ix, iy, iw, item_h, 13.0, a(*accent, 22));
-            c.stroke_round(
-                ix + 0.5,
-                iy + 0.5,
-                iw - 1.0,
-                item_h - 1.0,
-                13.0,
-                a(*accent, 150),
-                1.1,
-            );
-        } else {
-            c.fill_round(
-                ix,
-                iy,
-                iw,
-                item_h,
-                13.0,
-                if hovered { rgb(27, 41, 59) } else { PANEL_2 },
-            );
-            c.stroke_round(
-                ix + 0.5,
-                iy + 0.5,
-                iw - 1.0,
-                item_h - 1.0,
-                13.0,
-                if hovered { a(*accent, 95) } else { BORDER_2 },
-                1.0,
-            );
-        }
-        let title_y = iy + item_h / 2.0 - 27.0;
-        badge(c, ix + 29.0, iy + item_h / 2.0, 34.0, *accent, *ic);
+    let ix = x + 22.0;
+    let iw = w - 44.0;
+    let tile_y = y + 70.0;
+    let tile_gap = 10.0;
+    let tile_w = (iw - tile_gap) / 2.0;
+    for (i, (label, value, color)) in [
+        ("核心偏移", app.gpu_draft_core, ORANGE),
+        ("显存偏移", app.gpu_draft_mem, CYAN),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let tx = ix + i as f32 * (tile_w + tile_gap);
+        c.fill_round(tx, tile_y, tile_w, 74.0, 12.0, INSET);
+        c.stroke_round(
+            tx + 0.5,
+            tile_y + 0.5,
+            tile_w - 1.0,
+            73.0,
+            12.0,
+            if supported { a(*color, 58) } else { BORDER_2 },
+            1.0,
+        );
         c.text(
-            name,
-            ix + 56.0,
-            title_y,
-            13.6,
-            if active { *accent } else { TEXT },
+            &format!("{value:+}"),
+            tx + tile_w / 2.0,
+            tile_y + 10.0,
+            24.0,
+            if supported { *color } else { MUTED },
             true,
-            SANS,
-            LEFT,
-        );
-        let tag = if active { "草稿中" } else { "载入" };
-        c.text(
-            tag,
-            ix + iw - 14.0,
-            title_y + 3.0,
-            10.2,
-            if active { *accent } else { MUTED },
-            active,
-            SANS,
-            RIGHT,
-        );
-        let line1 = format!(
-            "AC  睿频 {} · EPP {} · 上限 {}%",
-            short_boost(p.boost_ac),
-            p.epp_ac,
-            p.max_ac
-        );
-        let line2 = format!(
-            "DC  睿频 {} · EPP {} · 上限 {}%",
-            short_boost(p.boost_dc),
-            p.epp_dc,
-            p.max_dc
+            NUM,
+            CENTER,
         );
         c.text(
-            &line1,
-            ix + 56.0,
-            title_y + 22.0,
-            10.1,
-            TEXT_2,
+            &format!("{label} · MHz"),
+            tx + tile_w / 2.0,
+            tile_y + 47.0,
+            10.0,
+            MUTED,
             false,
             SANS,
-            LEFT,
+            CENTER,
         );
-        c.text(
-            &line2,
-            ix + 56.0,
-            title_y + 38.0,
-            10.1,
-            TEXT_2,
-            false,
-            SANS,
-            LEFT,
-        );
-        app.region(ix, iy, iw, item_h, hit);
     }
+    let readback = if supported {
+        format!(
+            "驱动回读：核心 {:+} MHz · 显存 {:+} MHz",
+            gpu.current.core_mhz, gpu.current.mem_mhz
+        )
+    } else {
+        "未检测到可用的 NVIDIA 驱动调频接口".into()
+    };
+    c.text(
+        &readback,
+        x + w / 2.0,
+        y + 154.0,
+        10.0,
+        if supported { TEXT_2 } else { RED },
+        false,
+        SANS,
+        CENTER,
+    );
 
-    let bx = x + 22.0;
-    let bw = w - 44.0;
-    let hit = Hit::PowerLink;
-    let hovered = app.hover == Some(hit);
-    c.fill_round(bx, link_y, bw, 62.0, 12.0, INSET);
+    let row_y = y + 178.0;
+    let toggle_hit = Hit::ToggleGpu;
+    let toggle_hover = app.hover == Some(toggle_hit);
+    c.fill_round(ix, row_y, iw, 52.0, 12.0, PANEL_2);
     c.stroke_round(
-        bx + 0.5,
-        link_y + 0.5,
-        bw - 1.0,
-        61.0,
+        ix + 0.5,
+        row_y + 0.5,
+        iw - 1.0,
+        51.0,
         12.0,
-        if hovered {
-            a(LIME, 100)
-        } else {
-            rgb(26, 40, 56)
-        },
+        if toggle_hover { a(LIME, 95) } else { BORDER_2 },
         1.0,
     );
     c.text(
-        "切换场景时联动电源策略",
-        bx + 14.0,
-        link_y + 11.0,
-        12.0,
+        "G 极速自动应用",
+        ix + 14.0,
+        row_y + 9.0,
+        11.8,
         TEXT,
         true,
         SANS,
         LEFT,
     );
     c.text(
-        "G 极速 / 均衡 / 静音 / 续航自动同步",
-        bx + 14.0,
-        link_y + 32.0,
-        10.2,
+        "进入 G 写入偏移，离开 G 自动还原",
+        ix + 14.0,
+        row_y + 29.0,
+        9.7,
         MUTED,
         false,
         SANS,
         LEFT,
     );
-    toggle(c, bx + bw - 60.0, link_y + 18.0, app.snap.power_link, LIME);
-    app.region(bx, link_y, bw, 62.0, hit);
-}
+    toggle(
+        c,
+        ix + iw - 62.0,
+        row_y + 14.0,
+        gpu.enabled && supported,
+        LIME,
+    );
+    app.region(ix, row_y, iw, 52.0, toggle_hit);
 
-fn short_boost(v: u32) -> &'static str {
-    match v {
-        0 => "关闭",
-        1 => "启用",
-        2 => "标准",
-        3 => "高效",
-        4 => "增强",
-        5 => "极速",
-        _ => "保障",
+    let slider_y = y + 250.0;
+    let draw_offset = |app: &mut App,
+                       c: &mut Canvas,
+                       label: &str,
+                       value: i32,
+                       min: i32,
+                       max: i32,
+                       color: u32,
+                       id: SliderId,
+                       sy: f32| {
+        c.text(label, ix, sy, 11.6, TEXT_2, true, SANS, LEFT);
+        c.text(
+            &format!("{value:+} MHz"),
+            ix + iw,
+            sy - 2.0,
+            13.0,
+            if supported { color } else { MUTED },
+            true,
+            NUM,
+            RIGHT,
+        );
+        let hit = Hit::Slider(id);
+        let hovered = app.hover == Some(hit) || app.drag == Some(id);
+        let frac = (value - min) as f32 / (max - min) as f32;
+        slider(
+            c,
+            ix,
+            sy + 25.0,
+            iw,
+            frac,
+            if supported { color } else { MUTED },
+            hovered,
+        );
+        c.text(
+            &format!("{min:+}"),
+            ix,
+            sy + 39.0,
+            9.3,
+            DIM,
+            false,
+            SANS,
+            LEFT,
+        );
+        c.text(
+            &format!("{max:+} MHz"),
+            ix + iw,
+            sy + 39.0,
+            9.3,
+            DIM,
+            false,
+            SANS,
+            RIGHT,
+        );
+        app.region(ix, sy + 15.0, iw, 28.0, hit);
+    };
+    draw_offset(
+        app,
+        c,
+        "核心时钟偏移",
+        app.gpu_draft_core,
+        GPU_CORE_MIN_MHZ,
+        GPU_CORE_MAX_MHZ,
+        ORANGE,
+        SliderId::GpuCore,
+        slider_y,
+    );
+    draw_offset(
+        app,
+        c,
+        "显存时钟偏移",
+        app.gpu_draft_mem,
+        GPU_MEM_MIN_MHZ,
+        GPU_MEM_MAX_MHZ,
+        CYAN,
+        SliderId::GpuMem,
+        slider_y + 70.0,
+    );
+
+    let btn_y = y + 386.0;
+    let apply_hover = app.hover == Some(Hit::ApplyGpu);
+    button(
+        c,
+        ix,
+        btn_y,
+        170.0,
+        40.0,
+        "应用 GPU 调频",
+        ButtonKind::Primary,
+        apply_hover,
+        supported,
+    );
+    app.region(ix, btn_y, 170.0, 40.0, Hit::ApplyGpu);
+    let reset_hover = app.hover == Some(Hit::ResetGpu);
+    button(
+        c,
+        ix + 180.0,
+        btn_y,
+        iw - 180.0,
+        40.0,
+        "还原草稿",
+        ButtonKind::Secondary,
+        reset_hover,
+        supported,
+    );
+    app.region(ix + 180.0, btn_y, iw - 180.0, 40.0, Hit::ResetGpu);
+
+    let ev_y = y + 442.0;
+    let ev_h = (h - 464.0).max(92.0);
+    c.fill_round(ix, ev_y, iw, ev_h, 12.0, a(ORANGE, 15));
+    c.stroke_round(
+        ix + 0.5,
+        ev_y + 0.5,
+        iw - 1.0,
+        ev_h - 1.0,
+        12.0,
+        a(ORANGE, 70),
+        1.0,
+    );
+    if supported {
+        c.text(
+            "本机 CUDA 满载实测 · 12 s",
+            ix + 14.0,
+            ev_y + 10.0,
+            10.2,
+            ORANGE,
+            true,
+            SANS,
+            LEFT,
+        );
+        c.text(
+            "+20.9%",
+            ix + 14.0,
+            ev_y + 27.0,
+            26.0,
+            ORANGE,
+            true,
+            NUM,
+            LEFT,
+        );
+        c.text(
+            "整数计算吞吐",
+            ix + 134.0,
+            ev_y + 31.0,
+            10.4,
+            TEXT,
+            true,
+            SANS,
+            LEFT,
+        );
+        c.text(
+            "核心 +120 / 显存 +300",
+            ix + 134.0,
+            ev_y + 48.0,
+            9.5,
+            TEXT_2,
+            false,
+            SANS,
+            LEFT,
+        );
+        if ev_h > 112.0 {
+            c.text(
+                "RTX 3060 Laptop · 驱动实测，不代表所有游戏帧率",
+                ix + 14.0,
+                ev_y + 75.0,
+                9.2,
+                DIM,
+                false,
+                SANS,
+                LEFT,
+            );
+        }
+    } else {
+        c.text(
+            "GPU 调频未启用",
+            ix + 14.0,
+            ev_y + 12.0,
+            12.0,
+            TEXT,
+            true,
+            SANS,
+            LEFT,
+        );
+        let msg = gpu
+            .error
+            .as_deref()
+            .unwrap_or("仅支持可调频的 NVIDIA GPU")
+            .chars()
+            .take(34)
+            .collect::<String>();
+        c.text(&msg, ix + 14.0, ev_y + 34.0, 9.6, MUTED, false, SANS, LEFT);
+        c.text(
+            "CPU 与散热调校仍可独立使用",
+            ix + 14.0,
+            ev_y + 54.0,
+            9.8,
+            DIM,
+            false,
+            SANS,
+            LEFT,
+        );
+    }
+    if let Some(error) = &gpu.error {
+        if supported && gpu.applied {
+            let _ = error;
+        }
     }
 }

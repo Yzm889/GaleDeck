@@ -8,6 +8,8 @@ pub use mock::MockBackend;
 #[cfg(windows)]
 mod awcc_bridge;
 #[cfg(windows)]
+mod nvml;
+#[cfg(windows)]
 mod windows;
 #[cfg(windows)]
 pub use windows::RealBackend;
@@ -21,6 +23,15 @@ pub trait Backend: Send {
     fn read_power(&mut self) -> Result<PowerSettings, String>;
     fn write_power(&mut self, settings: &PowerSettings) -> Result<(), String>;
     fn sample_system(&mut self) -> SystemSample;
+    /// Read the current per-device NVIDIA graphics/memory clock offsets.
+    fn read_gpu_offsets(&mut self) -> Result<GpuOffsets, String> {
+        Err("此后端未提供 GPU 频率调校".into())
+    }
+    /// Apply offsets through the vendor driver. Implementations verify the
+    /// result by reading it back, and undo partial writes on failure.
+    fn write_gpu_offsets(&mut self, _offsets: GpuOffsets) -> Result<(), String> {
+        Err("此后端未提供 GPU 频率调校".into())
+    }
 }
 
 /// Write all fan duties as a group. Dell firmware briefly rebalances fans when

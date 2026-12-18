@@ -3,6 +3,7 @@
 //! telemetry, foreground process detection and optional nvidia-smi.
 
 use super::awcc_bridge::AwccBridge;
+use super::nvml::Nvml;
 use super::Backend;
 use crate::domain::*;
 use std::ffi::c_void;
@@ -572,6 +573,7 @@ pub struct RealBackend {
     last_gpu_poll: Option<Instant>,
     gpu_available: bool,
     power_cache: Result<PowerSettings, String>,
+    nvml: Result<Nvml, String>,
 }
 
 // SAFETY: see `unsafe impl Send for WmiAwcc` above; all fields are plain data
@@ -590,6 +592,7 @@ impl RealBackend {
             last_gpu_poll: None,
             gpu_available: true,
             power_cache: read_power(),
+            nvml: Nvml::open(),
         })
     }
 }
@@ -644,6 +647,23 @@ impl Backend for RealBackend {
         write_power(settings)?;
         self.power_cache = Ok(settings.clone().clamped());
         Ok(())
+    }
+
+    fn read_gpu_offsets(&mut self) -> Result<GpuOffsets, String> {
+        match &self.nvml {
+            Ok(nvml) => nvml.read(),
+            Err(error) => Err(error.clone()),
+        }
+    }
+
+    fn write_gpu_offsets(&mut self, offsets: GpuOffsets) -> Result<(), String> {
+        match &self.nvml {
+            Ok(nvml) => {
+                nvml.write(offsets)?;
+                Ok(())
+            }
+            Err(error) => Err(error.clone()),
+        }
     }
 
     fn sample_system(&mut self) -> SystemSample {

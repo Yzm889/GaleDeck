@@ -69,6 +69,8 @@ pub enum SliderId {
     EppDc,
     MaxAc,
     MaxDc,
+    GpuCore,
+    GpuMem,
 }
 
 impl SliderId {
@@ -117,6 +119,9 @@ pub enum Hit {
     GamePrev,
     GameNext,
     ToggleTray,
+    ToggleGpu,
+    ApplyGpu,
+    ResetGpu,
 }
 
 #[derive(Clone, Debug)]
@@ -170,6 +175,10 @@ pub struct App {
     pub(crate) power_draft: PowerSettings,
     pub(crate) power_dirty: bool,
     pub(crate) power_ignore_until: Option<Instant>,
+    pub(crate) gpu_draft_core: i32,
+    pub(crate) gpu_draft_mem: i32,
+    pub(crate) gpu_dirty: bool,
+    pub(crate) gpu_ignore_until: Option<Instant>,
     pub(crate) chart_tab: u8,
     pub(crate) log_scroll: usize,
     pub(crate) action_sent: bool,
@@ -218,6 +227,10 @@ impl App {
             power_draft: PowerSettings::default(),
             power_dirty: false,
             power_ignore_until: None,
+            gpu_draft_core: GPU_DEFAULT_CORE_MHZ,
+            gpu_draft_mem: GPU_DEFAULT_MEM_MHZ,
+            gpu_dirty: false,
+            gpu_ignore_until: None,
             chart_tab: 0,
             log_scroll: 0,
             action_sent: false,
@@ -460,6 +473,8 @@ impl App {
                 self.manual_draft = [s.manual[0], s.manual[1]];
             }
             self.power_draft = s.power.clone();
+            self.gpu_draft_core = s.gpu.requested.core_mhz;
+            self.gpu_draft_mem = s.gpu.requested.mem_mhz;
             if self.args.demo_history > 0 {
                 self.seed_demo_history(&s);
                 self.demo_seeded = true;
@@ -498,6 +513,15 @@ impl App {
                 .unwrap_or(false);
             if !self.power_dirty && !ignore_power && !matches!(self.drag, Some(d) if d.is_power()) {
                 self.power_draft = self.snap.power.clone();
+            }
+            let ignore_gpu = self
+                .gpu_ignore_until
+                .map(|t| Instant::now() < t)
+                .unwrap_or(false);
+            let dragging_gpu = matches!(self.drag, Some(SliderId::GpuCore | SliderId::GpuMem));
+            if !self.gpu_dirty && !ignore_gpu && !dragging_gpu {
+                self.gpu_draft_core = self.snap.gpu.requested.core_mhz;
+                self.gpu_draft_mem = self.snap.gpu.requested.mem_mhz;
             }
         }
         self.invalidate();
@@ -761,6 +785,32 @@ impl App {
                 self.toast("已还原为最后一次下发的调校值", LogLevel::Info);
                 self.invalidate();
             }
+            Hit::ToggleGpu => {
+                let enable = !self.snap.gpu.enabled;
+                self.gpu_dirty = false;
+                self.gpu_ignore_until = Some(Instant::now() + Duration::from_millis(1400));
+                self.send(Command::ApplyGpuTuning {
+                    enabled: enable,
+                    core_mhz: self.gpu_draft_core,
+                    mem_mhz: self.gpu_draft_mem,
+                });
+            }
+            Hit::ApplyGpu => {
+                self.gpu_dirty = false;
+                self.gpu_ignore_until = Some(Instant::now() + Duration::from_millis(1800));
+                self.send(Command::ApplyGpuTuning {
+                    enabled: true,
+                    core_mhz: self.gpu_draft_core,
+                    mem_mhz: self.gpu_draft_mem,
+                });
+            }
+            Hit::ResetGpu => {
+                self.gpu_draft_core = self.snap.gpu.requested.core_mhz;
+                self.gpu_draft_mem = self.snap.gpu.requested.mem_mhz;
+                self.gpu_dirty = false;
+                self.toast("已还原 GPU 草稿为当前保存值", LogLevel::Info);
+                self.invalidate();
+            }
             Hit::WinMin => unsafe {
                 let _ = ShowWindow(self.hwnd, SW_MINIMIZE);
             },
@@ -923,6 +973,18 @@ impl App {
             SliderId::MaxDc => {
                 self.ensure_power_draft();
                 self.power_draft.max_dc = (25.0 + t * 75.0).round() as u32;
+            }
+            SliderId::GpuCore => {
+                self.gpu_draft_core = (GPU_CORE_MIN_MHZ as f32
+                    + t * (GPU_CORE_MAX_MHZ - GPU_CORE_MIN_MHZ) as f32)
+                    .round() as i32;
+                self.gpu_dirty = true;
+            }
+            SliderId::GpuMem => {
+                self.gpu_draft_mem = (GPU_MEM_MIN_MHZ as f32
+                    + t * (GPU_MEM_MAX_MHZ - GPU_MEM_MIN_MHZ) as f32)
+                    .round() as i32;
+                self.gpu_dirty = true;
             }
         }
         self.invalidate();
@@ -1380,6 +1442,11 @@ fn placeholder_snapshot() -> Snapshot {
         close_to_tray: true,
         game_processes: Vec::new(),
         auto_delay_ms: 3000,
+        gpu: GpuTuning {
+            supported: true,
+            enabled: true,
+            ..GpuTuning::default()
+        },
         notice: None,
     }
 }
@@ -1421,6 +1488,11 @@ fn demo_commands(action: &str) -> Vec<Command> {
             max_ac: 100,
             max_dc: 100,
         })],
+        "gpu" | "gtuned" => vec![Command::ApplyGpuTuning {
+            enabled: true,
+            core_mhz: 120,
+            mem_mhz: 300,
+        }],
         _ => vec![],
     }
 }

@@ -54,6 +54,10 @@ pub struct Config {
     pub curve: Vec<u8>,
     pub curve_name: String,
     pub power_tuning: PowerSettings,
+    /// Apply the NVIDIA driver clock offsets when G mode is engaged.
+    pub gpu_tuning: bool,
+    pub gpu_core_mhz: i32,
+    pub gpu_mem_mhz: i32,
     pub telemetry_log: bool,
     pub poll_ms: u64,
     pub game_processes: Vec<String>,
@@ -76,6 +80,9 @@ impl Default for Config {
             curve: CURVE_BALANCED.to_vec(),
             curve_name: "均衡".into(),
             power_tuning: ScenarioId::Balanced.power().unwrap_or_default(),
+            gpu_tuning: true,
+            gpu_core_mhz: GPU_DEFAULT_CORE_MHZ,
+            gpu_mem_mhz: GPU_DEFAULT_MEM_MHZ,
             telemetry_log: true,
             poll_ms: 1000,
             close_to_tray: true,
@@ -132,6 +139,15 @@ impl Config {
         }
         if let Some(v) = kv.get("fan_mode").and_then(|v| FanMode::parse(v)) {
             cfg.fan_mode = v;
+        }
+        if let Some(v) = kv.get("gpu_tuning") {
+            cfg.gpu_tuning = parse_bool(v);
+        }
+        if let Some(v) = kv.get("gpu_core_mhz").and_then(|v| v.parse::<i32>().ok()) {
+            cfg.gpu_core_mhz = v.clamp(GPU_CORE_MIN_MHZ, GPU_CORE_MAX_MHZ);
+        }
+        if let Some(v) = kv.get("gpu_mem_mhz").and_then(|v| v.parse::<i32>().ok()) {
+            cfg.gpu_mem_mhz = v.clamp(GPU_MEM_MIN_MHZ, GPU_MEM_MAX_MHZ);
         }
         if let Some(v) = kv.get("manual_cpu").and_then(|v| v.parse::<u16>().ok()) {
             cfg.manual_cpu = (v as u8).clamp(MIN_USER_FAN, 100);
@@ -194,11 +210,11 @@ impl Config {
         let header = if preset {
             "# GaleDeck preset v1\npreset_version=1\n"
         } else {
-            "# GaleDeck configuration v3\n"
+            "# GaleDeck configuration v4\n"
         };
         format!(
             "{header}auto_enabled={}\nauto_game={}\nauto_battery={}\nauto_delay_ms={}\npower_link={}\ntelemetry_log={}\nclose_to_tray={}\n\
-fan_mode={}\nmanual_cpu={}\nmanual_gpu={}\ncurve={}\ncurve_name={}\npoll_ms={}\n\
+ fan_mode={}\ngpu_tuning={}\ngpu_core_mhz={}\ngpu_mem_mhz={}\nmanual_cpu={}\nmanual_gpu={}\ncurve={}\ncurve_name={}\npoll_ms={}\n\
 game_processes={}\n\
 power_boost_ac={}\npower_boost_dc={}\npower_epp_ac={}\npower_epp_dc={}\npower_max_ac={}\npower_max_dc={}\n",
             b(self.auto_enabled),
@@ -209,6 +225,9 @@ power_boost_ac={}\npower_boost_dc={}\npower_epp_ac={}\npower_epp_dc={}\npower_ma
             b(self.telemetry_log),
             b(self.close_to_tray),
             self.fan_mode.key(),
+            b(self.gpu_tuning),
+            self.gpu_core_mhz,
+            self.gpu_mem_mhz,
             self.manual_cpu,
             self.manual_gpu,
             curve.join(","),
@@ -263,9 +282,17 @@ power_boost_ac={}\npower_boost_dc={}\npower_epp_ac={}\npower_epp_dc={}\npower_ma
                 return Err(format!("预设不完整，缺少字段 {required}"));
             }
         }
-        let parsed = Self::parse_text(&text);
+        let mut parsed = Self::parse_text(&text);
         if parsed.curve.len() != CURVE_TEMPS.len() {
             return Err("预设曲线必须包含 6 个温控节点".into());
+        }
+        // v0.3 presets predate GPU tuning. Importing an old tuning file must
+        // not opt the user into overclocking merely because the new fields
+        // are absent; new exports always carry their GPU preferences.
+        if !kv.contains_key("gpu_tuning") {
+            parsed.gpu_tuning = false;
+            parsed.gpu_core_mhz = 0;
+            parsed.gpu_mem_mhz = 0;
         }
         Ok(parsed)
     }
@@ -311,6 +338,10 @@ pub struct Rollback {
     pub fan_boost: Vec<(u8, u8)>,
     pub power: PowerSettings,
     pub power_valid: bool,
+    /// Captured from NVML before the first GPU offset change.
+    pub gpu_valid: bool,
+    pub gpu_core_offset_mhz: i32,
+    pub gpu_mem_offset_mhz: i32,
 }
 
 impl Rollback {
@@ -343,6 +374,15 @@ impl Rollback {
             fan_boost,
             power,
             power_valid: parse_bool(kv.get("power_valid").map(String::as_str).unwrap_or("0")),
+            gpu_valid: parse_bool(kv.get("gpu_valid").map(String::as_str).unwrap_or("0")),
+            gpu_core_offset_mhz: kv
+                .get("gpu_core_offset_mhz")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0),
+            gpu_mem_offset_mhz: kv
+                .get("gpu_mem_offset_mhz")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0),
         })
     }
     pub fn save(&self, paths: &AppPaths) -> Result<(), String> {
@@ -354,7 +394,7 @@ impl Rollback {
             .collect();
         let text = format!(
             "# Original state captured by GaleDeck before its first change.\n\
-profile_id={}\nfan_boost={}\npower_valid={}\nboost_ac={}\nboost_dc={}\nepp_ac={}\nepp_dc={}\nmax_ac={}\nmax_dc={}\n",
+profile_id={}\nfan_boost={}\npower_valid={}\nboost_ac={}\nboost_dc={}\nepp_ac={}\nepp_dc={}\nmax_ac={}\nmax_dc={}\ngpu_valid={}\ngpu_core_offset_mhz={}\ngpu_mem_offset_mhz={}\n",
             self.profile_id,
             fans.join(","),
             if self.power_valid { "1" } else { "0" },
@@ -363,7 +403,10 @@ profile_id={}\nfan_boost={}\npower_valid={}\nboost_ac={}\nboost_dc={}\nepp_ac={}
             self.power.epp_ac,
             self.power.epp_dc,
             self.power.max_ac,
-            self.power.max_dc
+            self.power.max_dc,
+            if self.gpu_valid { "1" } else { "0" },
+            self.gpu_core_offset_mhz,
+            self.gpu_mem_offset_mhz
         );
         write_atomic(&paths.rollback(), text.as_bytes())
     }
@@ -441,5 +484,35 @@ pub fn local_times() -> (String, String, String) {
             ),
             format!("{}", secs % 86400),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_preset_import_does_not_enable_gpu_tuning() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join(format!(
+                "galedeck-legacy-preset-{}-{}.ini",
+                std::process::id(),
+                unix_ms()
+            ));
+        let legacy = "# GaleDeck preset v1\npreset_version=1\nfan_mode=firmware\n\
+                      curve=32,36,44,58,78,100\nmanual_cpu=60\nmanual_gpu=60\npower_epp_ac=25\n";
+        fs::write(&path, legacy).unwrap();
+        let imported = Config::import_preset(&path).unwrap();
+        let _ = fs::remove_file(&path);
+        assert!(!imported.gpu_tuning);
+        assert_eq!(imported.gpu_core_mhz, 0);
+        assert_eq!(imported.gpu_mem_mhz, 0);
+        fs::write(&path, Config::default().to_text(true)).unwrap();
+        let current = Config::import_preset(&path).unwrap();
+        let _ = fs::remove_file(&path);
+        assert!(current.gpu_tuning);
+        assert_eq!(current.gpu_core_mhz, GPU_DEFAULT_CORE_MHZ);
+        assert_eq!(current.gpu_mem_mhz, GPU_DEFAULT_MEM_MHZ);
     }
 }

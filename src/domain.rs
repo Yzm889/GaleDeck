@@ -10,6 +10,14 @@ pub const G_MODE_PROFILE: u32 = 0xAB;
 pub const CUSTOM_PROFILE: u32 = 0x00;
 pub const MIN_USER_FAN: u8 = 30;
 pub const FAILSAFE_TEMP_C: f32 = 92.0;
+/// Conservative user-facing limits for NVIDIA's per-device clock offsets.
+/// The driver still validates each request against the actual GPU limits.
+pub const GPU_CORE_MIN_MHZ: i32 = -100;
+pub const GPU_CORE_MAX_MHZ: i32 = 200;
+pub const GPU_MEM_MIN_MHZ: i32 = -200;
+pub const GPU_MEM_MAX_MHZ: i32 = 600;
+pub const GPU_DEFAULT_CORE_MHZ: i32 = 120;
+pub const GPU_DEFAULT_MEM_MHZ: i32 = 300;
 
 /// Fixed temperature axis of the fan curve editor (°C).
 pub const CURVE_TEMPS: [f32; 6] = [40.0, 52.0, 64.0, 76.0, 86.0, 96.0];
@@ -78,7 +86,7 @@ impl ScenarioId {
 
     pub fn tagline(self) -> &'static str {
         match self {
-            Self::GMode => "释放全部性能，双风扇 100% 直驱保活",
+            Self::GMode => "CPU 激进、双风扇满转，NVIDIA 驱动调频协同",
             Self::Balanced => "日常与游戏的甜点，性能与噪声兼顾",
             Self::Quiet => "压低睿频与噪声，适合办公、影音与夜间",
             Self::Saver => "限制功耗与峰值频率，延长离电续航",
@@ -148,6 +156,44 @@ impl ScenarioId {
 impl fmt::Display for ScenarioId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.name())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct GpuOffsets {
+    /// Per-device core-clock offset in MHz, relative to the stock V/F curve.
+    pub core_mhz: i32,
+    /// Per-device memory transfer-rate offset in MHz.
+    pub mem_mhz: i32,
+}
+
+/// Driver-backed GPU tuning state, included in every telemetry snapshot.
+#[derive(Clone, Debug)]
+pub struct GpuTuning {
+    pub supported: bool,
+    /// Current offsets read back from the driver.
+    pub current: GpuOffsets,
+    /// User's saved preference; enabled means G mode should apply the offsets.
+    pub enabled: bool,
+    /// Last successfully applied offsets are active (not merely requested).
+    pub applied: bool,
+    pub requested: GpuOffsets,
+    pub error: Option<String>,
+}
+
+impl Default for GpuTuning {
+    fn default() -> Self {
+        Self {
+            supported: false,
+            current: GpuOffsets::default(),
+            enabled: true,
+            applied: false,
+            requested: GpuOffsets {
+                core_mhz: GPU_DEFAULT_CORE_MHZ,
+                mem_mhz: GPU_DEFAULT_MEM_MHZ,
+            },
+            error: None,
+        }
     }
 }
 
@@ -457,6 +503,7 @@ pub struct Snapshot {
     pub close_to_tray: bool,
     pub game_processes: Vec<String>,
     pub auto_delay_ms: u64,
+    pub gpu: GpuTuning,
     pub notice: Option<String>,
 }
 

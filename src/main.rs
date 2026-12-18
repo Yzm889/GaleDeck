@@ -29,6 +29,9 @@ GaleDeck · 游匣性能中枢
   galedeck power preset <quiet|balanced|gmode|saver>
   galedeck power set [--boost-ac N] [--boost-dc N] [--epp-ac N] [--epp-dc N]
                      [--max-ac N] [--max-dc N]
+  galedeck gpu [show]                      查看 NVIDIA 驱动频率偏移
+  galedeck gpu set <core_mhz> <mem_mhz>    应用偏移（核心 -100..200 / 显存 -200..600）
+  galedeck gpu off                         还原核心与显存偏移
   galedeck auto show
   galedeck auto main <on|off>
   galedeck auto game <on|off>
@@ -91,6 +94,7 @@ fn run() -> Result<(), String> {
         "scenario" => cmd_scenario(&raw[1..]),
         "fan" => cmd_fan(&raw[1..]),
         "power" => cmd_power(&raw[1..]),
+        "gpu" => cmd_gpu(&raw[1..]),
         "auto" => cmd_auto(&raw[1..]),
         "telemetry" => cmd_telemetry(&raw[1..]),
         "rollback" => cmd_rollback(&raw[1..]),
@@ -551,6 +555,7 @@ fn print_status(s: &Snapshot) {
     }
     println!();
     println!("电源    {}", fmt_power(&s.power));
+    print_gpu_line(&s.gpu);
     println!(
         "策略    自动托管 {} · 游戏自动 {} · 离电自动 {} · 场景联动电源 {}",
         yesno(s.auto_enabled),
@@ -580,6 +585,27 @@ fn yesno(v: bool) -> &'static str {
         "是"
     } else {
         "否"
+    }
+}
+
+fn print_gpu_line(gpu: &GpuTuning) {
+    if gpu.supported {
+        println!(
+            "GPU     核心 {:+#} MHz · 显存 {:+#} MHz  |  驱动调频{}  |  G 模式自动应用 {}",
+            gpu.current.core_mhz,
+            gpu.current.mem_mhz,
+            if gpu.applied {
+                "生效中"
+            } else {
+                "未激活"
+            },
+            if gpu.enabled { "开" } else { "关" }
+        );
+    } else {
+        println!(
+            "GPU     驱动调频不可用：{}",
+            gpu.error.as_deref().unwrap_or("未检测到 NVIDIA 设备")
+        );
     }
 }
 
@@ -643,9 +669,21 @@ fn print_json(s: &Snapshot) {
         })
         .collect();
     let gpu = s.system.gpu.as_ref();
+    let gt = &s.gpu;
+    let gpu_tuning = format!(
+        "{{\"supported\":{},\"core_offset_mhz\":{},\"mem_offset_mhz\":{},\"enabled\":{},\"applied\":{},\"requested_core_mhz\":{},\"requested_mem_mhz\":{},\"error\":{}}}",
+        gt.supported,
+        gt.current.core_mhz,
+        gt.current.mem_mhz,
+        gt.enabled,
+        gt.applied,
+        gt.requested.core_mhz,
+        gt.requested.mem_mhz,
+        gt.error.as_ref().map(|x| format!("\"{}\"", json_escape(x))).unwrap_or_else(|| "null".into()),
+    );
     let p = &s.power;
     println!(
-        "{{\"device\":{{\"vendor\":\"{}\",\"model\":\"{}\",\"bios\":\"{}\",\"backend\":\"{}\",\"admin\":{},\"thermal_api\":{},\"power_api\":{}}},\"telemetry_ok\":{},\"owned\":{},\"rollback_available\":{},\"active_scenario\":{},\"fan_mode\":\"{}\",\"profile_id\":{},\"profile_name\":\"{}\",\"sensors\":[{}],\"fans\":[{}],\"system\":{{\"on_ac\":{},\"battery_percent\":{},\"cpu_usage_percent\":{:.1},\"gpu_util_percent\":{},\"gpu_power_w\":{}}},\"power\":{{\"boost_ac\":{},\"boost_dc\":{},\"epp_ac\":{},\"epp_dc\":{},\"max_ac\":{},\"max_dc\":{}}},\"auto\":{{\"enabled\":{},\"game\":{},\"battery\":{},\"power_link\":{}}},\"latency_ms\":{},\"error\":{},\"notice\":{}}}",
+        "{{\"device\":{{\"vendor\":\"{}\",\"model\":\"{}\",\"bios\":\"{}\",\"backend\":\"{}\",\"admin\":{},\"thermal_api\":{},\"power_api\":{}}},\"telemetry_ok\":{},\"owned\":{},\"rollback_available\":{},\"active_scenario\":{},\"fan_mode\":\"{}\",\"profile_id\":{},\"profile_name\":\"{}\",\"sensors\":[{}],\"fans\":[{}],\"system\":{{\"on_ac\":{},\"battery_percent\":{},\"cpu_usage_percent\":{:.1},\"gpu_util_percent\":{},\"gpu_power_w\":{}}},\"power\":{{\"boost_ac\":{},\"boost_dc\":{},\"epp_ac\":{},\"epp_dc\":{},\"max_ac\":{},\"max_dc\":{}}},\"gpu_tuning\":{},\"auto\":{{\"enabled\":{},\"game\":{},\"battery\":{},\"power_link\":{}}},\"latency_ms\":{},\"error\":{},\"notice\":{}}}",
         json_escape(&caps.vendor), json_escape(&caps.model), json_escape(&caps.bios), json_escape(&caps.backend), caps.admin, caps.thermal_api, caps.power_api,
         s.telemetry_ok, s.owned, s.rollback_available,
         s.active_scenario.map(|x| format!("\"{}\"", x.key())).unwrap_or_else(|| "null".into()),
@@ -656,7 +694,7 @@ fn print_json(s: &Snapshot) {
         s.system.cpu_usage_pct,
         gpu.and_then(|g| g.util_pct).map(|v| format!("{v:.1}")).unwrap_or_else(|| "null".into()),
         gpu.and_then(|g| g.power_w).map(|v| format!("{v:.1}")).unwrap_or_else(|| "null".into()),
-        p.boost_ac, p.boost_dc, p.epp_ac, p.epp_dc, p.max_ac, p.max_dc,
+        p.boost_ac, p.boost_dc, p.epp_ac, p.epp_dc, p.max_ac, p.max_dc, gpu_tuning,
         s.auto_enabled, s.auto_game, s.auto_battery, s.power_link, s.latency_ms,
         s.error.as_ref().map(|x| format!("\"{}\"", json_escape(x))).unwrap_or_else(|| "null".into()),
         s.notice.as_ref().map(|x| format!("\"{}\"", json_escape(x))).unwrap_or_else(|| "null".into()),
@@ -749,6 +787,21 @@ fn cmd_doctor(args: &[String]) -> Result<(), String> {
         &format!("{spinnable}/{} 个可读", c.fans.len()),
     );
     row(true, "防过热保护", "任一热区达到 92°C 时风扇强制 100%");
+    row(
+        s.gpu.supported,
+        "NVIDIA 驱动调频",
+        &if s.gpu.supported {
+            format!(
+                "NVML 可读写，当前核心 {:+#} MHz / 显存 {:+#} MHz",
+                s.gpu.current.core_mhz, s.gpu.current.mem_mhz
+            )
+        } else {
+            s.gpu
+                .error
+                .clone()
+                .unwrap_or_else(|| "未检测到支持的 NVIDIA 设备".into())
+        },
+    );
     if s.rollback_available {
         println!("  回滚基线已保存，可通过 galedeck rollback 还原。");
     }
@@ -793,6 +846,20 @@ fn print_effect(s: &Snapshot, sion: &str) {
         println!("  风扇目标: {}", targets.join("  "));
     }
     println!("  电源策略: {}", fmt_power(&s.power));
+    if s.gpu.supported {
+        println!(
+            "  GPU 偏移: 核心 {:+#} MHz / 显存 {:+#} MHz（{}）",
+            s.gpu.current.core_mhz,
+            s.gpu.current.mem_mhz,
+            if s.gpu.applied {
+                "驱动已确认"
+            } else {
+                "未激活"
+            }
+        );
+    } else if let Some(error) = &s.gpu.error {
+        println!("  GPU 调频: 不可用 · {error}");
+    }
     if let Some(n) = &s.notice {
         println!("  提示: {n}");
     }
@@ -1100,6 +1167,71 @@ fn cmd_telemetry(args: &[String]) -> Result<(), String> {
     println!("周期遥测 CSV 记录 → {}", if v { "开启" } else { "暂停" });
     if let Some(p) = session.paths.config().parent() {
         println!("数据目录: {}", p.display());
+    }
+    session.close();
+    Ok(())
+}
+
+fn cmd_gpu(args: &[String]) -> Result<(), String> {
+    let opts = CliOptions::parse(args, &[], &[])?;
+    let action = opts
+        .positional
+        .first()
+        .map(String::as_str)
+        .unwrap_or("show");
+    let mut session = Session::open(&opts)?;
+    match action {
+        "show" | "status" => print_status(&session.snap),
+        "off" | "reset" => {
+            let desired = session.snap.gpu.requested;
+            session.exec(&[Command::ApplyGpuTuning {
+                enabled: false,
+                core_mhz: desired.core_mhz,
+                mem_mhz: desired.mem_mhz,
+            }])?;
+            if session.snap.gpu.applied {
+                return Err(session
+                    .snap
+                    .gpu
+                    .error
+                    .clone()
+                    .unwrap_or_else(|| "GPU 偏移还原未确认".into()));
+            }
+            print_effect(&session.snap, "已关闭 GPU 驱动调频");
+        }
+        "set" => {
+            if opts.positional.len() != 3 {
+                return Err(
+                    "用法: galedeck gpu set <core_mhz> <mem_mhz>（单位 MHz，可带正负号）".into(),
+                );
+            }
+            let core: i32 = opts.positional[1]
+                .parse()
+                .map_err(|_| "核心偏移需要整数 MHz".to_string())?;
+            let mem: i32 = opts.positional[2]
+                .parse()
+                .map_err(|_| "显存偏移需要整数 MHz".to_string())?;
+            session.exec(&[Command::ApplyGpuTuning {
+                enabled: true,
+                core_mhz: core,
+                mem_mhz: mem,
+            }])?;
+            let gpu = &session.snap.gpu;
+            if !gpu.applied
+                || gpu.current
+                    != (GpuOffsets {
+                        core_mhz: core,
+                        mem_mhz: mem,
+                    })
+            {
+                return Err(gpu
+                    .error
+                    .clone()
+                    .unwrap_or_else(|| "GPU 驱动未确认请求的偏移".into()));
+            }
+            print_effect(&session.snap, "NVIDIA 驱动偏移已应用并回读确认");
+        }
+        other => return Err(format!("未知 gpu 子命令 `{other}`，可用 show | set | off")),
     }
     session.close();
     Ok(())

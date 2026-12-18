@@ -13,6 +13,7 @@ pub struct MockBackend {
     cpu_temp: f32,
     gpu_temp: f32,
     power: PowerSettings,
+    gpu_offsets: GpuOffsets,
     pub on_ac: bool,
     pub foreground_game: Option<String>,
 }
@@ -27,6 +28,7 @@ impl MockBackend {
             cpu_temp: 54.0,
             gpu_temp: 48.0,
             power: ScenarioId::Balanced.power().unwrap_or_default(),
+            gpu_offsets: GpuOffsets::default(),
             on_ac: true,
             foreground_game: None,
         }
@@ -227,8 +229,10 @@ impl Backend for MockBackend {
             mem_total_mb: Some(6144),
             power_w: Some(gpu_power),
             power_limit_w: Some(130.0),
-            gfx_clock_mhz: Some((980.0 + gpu_load * 880.0) as u32),
-            mem_clock_mhz: Some(6001),
+            gfx_clock_mhz: Some(
+                (980.0 + gpu_load * 880.0 + self.gpu_offsets.core_mhz as f32) as u32,
+            ),
+            mem_clock_mhz: Some((6001 + self.gpu_offsets.mem_mhz / 2) as u32),
             pstate: Some(if gpu_load > 0.25 {
                 "P0".into()
             } else {
@@ -245,5 +249,19 @@ impl Backend for MockBackend {
                 .clone()
                 .or_else(|| Some("galedeck.exe".into())),
         }
+    }
+
+    fn read_gpu_offsets(&mut self) -> Result<GpuOffsets, String> {
+        Ok(self.gpu_offsets)
+    }
+
+    fn write_gpu_offsets(&mut self, offsets: GpuOffsets) -> Result<(), String> {
+        if !(GPU_CORE_MIN_MHZ..=GPU_CORE_MAX_MHZ).contains(&offsets.core_mhz)
+            || !(GPU_MEM_MIN_MHZ..=GPU_MEM_MAX_MHZ).contains(&offsets.mem_mhz)
+        {
+            return Err("模拟器：GPU 偏移超出驱动允许范围".into());
+        }
+        self.gpu_offsets = offsets;
+        Ok(())
     }
 }
