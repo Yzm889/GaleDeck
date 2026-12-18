@@ -1,0 +1,3 @@
+// GaleDeck application icon. Resource ID 1 is loaded by the GUI for the
+// Explorer executable, window/taskbar and notification area.
+1 ICON "galedeck.ico"

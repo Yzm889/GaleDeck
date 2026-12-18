@@ -33,6 +33,25 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 pub const SIDEBAR_W: f32 = 242.0;
 pub const TITLE_H: f32 = 62.0;
 pub const GAMES_PER_PAGE: usize = 10;
+const APP_ICON_RESOURCE: usize = 1;
+
+/// Load a size-matched frame from the embedded RT_GROUP_ICON. The returned
+/// handle is owned by the caller (it is not a shared system icon).
+fn load_app_icon(cx: i32, cy: i32) -> Option<HICON> {
+    let hinstance = unsafe { GetModuleHandleW(None) }.ok()?;
+    unsafe {
+        LoadImageW(
+            Some(hinstance.into()),
+            PCWSTR(APP_ICON_RESOURCE as *const u16),
+            IMAGE_ICON,
+            cx.max(1),
+            cy.max(1),
+            LR_DEFAULTCOLOR,
+        )
+    }
+    .ok()
+    .map(|handle| HICON(handle.0))
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Page {
@@ -189,9 +208,21 @@ pub struct App {
     pub(crate) game_editing: bool,
     pub(crate) game_page: usize,
     pub(crate) tray_added: bool,
+    tray_hicon: Option<HICON>,
+    tray_retry_at: Option<Instant>,
     pub(crate) taskbar_msg: u32,
     pub(crate) quitting: bool,
     pub(crate) quit_deadline: Option<Instant>,
+}
+
+impl Drop for App {
+    fn drop(&mut self) {
+        if let Some(icon) = self.tray_hicon.take() {
+            unsafe {
+                let _ = DestroyIcon(icon);
+            }
+        }
+    }
 }
 
 impl App {
@@ -241,6 +272,11 @@ impl App {
             game_editing: false,
             game_page: 0,
             tray_added: false,
+            tray_hicon: {
+                let size = unsafe { GetSystemMetrics(SM_CXSMICON) }.max(16);
+                load_app_icon(size, size)
+            },
+            tray_retry_at: None,
             taskbar_msg: 0,
             quitting: false,
             quit_deadline: None,
@@ -293,7 +329,9 @@ impl App {
         if action == NIM_ADD.0 || action == NIM_DELETE.0 {
             nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
             nid.uCallbackMessage = WM_APP + 1;
-            nid.hIcon = unsafe { LoadIconW(None, IDI_APPLICATION) }.unwrap_or_default();
+            nid.hIcon = self
+                .tray_hicon
+                .unwrap_or_else(|| unsafe { LoadIconW(None, IDI_APPLICATION).unwrap_or_default() });
             let tip: Vec<u16> = "GaleDeck · 游匣性能中枢".encode_utf16().collect();
             for (slot, ch) in nid.szTip.iter_mut().zip(tip.into_iter().take(126)) {
                 *slot = ch;
@@ -306,7 +344,15 @@ impl App {
         if self.tray_added || self.hwnd.0.is_null() {
             return;
         }
-        let nid = self.tray_icon(NIM_ADD.0);
+        let mut nid = self.tray_icon(NIM_ADD.0);
+        // Rust does not preserve padding bytes when a value is moved. The
+        // notification shell validates the full native structure, so clear
+        // the two x64 alignment gaps before crossing the FFI boundary.
+        unsafe {
+            let raw = &mut nid as *mut NOTIFYICONDATAW as *mut u8;
+            raw.add(4).write_bytes(0, 4);
+            raw.add(28).write_bytes(0, 4);
+        }
         if unsafe { Shell_NotifyIconW(NIM_ADD, &nid) }.as_bool() {
             self.tray_added = true;
         }
@@ -1279,6 +1325,15 @@ impl App {
     }
 
     fn timer_tick(&mut self) {
+        if !self.args.simulate
+            && !self.tray_added
+            && self
+                .tray_retry_at
+                .is_none_or(|deadline| Instant::now() >= deadline)
+        {
+            self.tray_retry_at = Some(Instant::now() + Duration::from_millis(500));
+            self.tray_add();
+        }
         if let Some(deadline) = self.quit_deadline {
             if Instant::now() >= deadline && !self.hwnd.0.is_null() {
                 self.tray_delete();
@@ -1562,6 +1617,17 @@ pub fn run(args: GuiArgs) -> Result<(), String> {
         wc.hCursor = LoadCursorW(None, IDC_ARROW).unwrap_or_default();
         wc.hbrBackground = HBRUSH(std::ptr::null_mut());
         wc.lpszClassName = PCWSTR(class_name.as_ptr());
+        let fallback_icon = LoadIconW(None, IDI_APPLICATION).unwrap_or_default();
+        wc.hIcon = load_app_icon(
+            GetSystemMetrics(SM_CXICON).max(32),
+            GetSystemMetrics(SM_CYICON).max(32),
+        )
+        .unwrap_or(fallback_icon);
+        wc.hIconSm = load_app_icon(
+            GetSystemMetrics(SM_CXSMICON).max(16),
+            GetSystemMetrics(SM_CYSMICON).max(16),
+        )
+        .unwrap_or(fallback_icon);
         if RegisterClassExW(&wc) == 0 {
             let err = GetLastError();
             if err != windows::Win32::Foundation::ERROR_CLASS_ALREADY_EXISTS {
@@ -1636,6 +1702,9 @@ pub fn run(args: GuiArgs) -> Result<(), String> {
         app.hwnd = hwnd;
         let _ = ShowWindow(hwnd, SW_SHOW);
         let _ = UpdateWindow(hwnd);
+        if !app.args.simulate {
+            app.tray_add();
+        }
         let _ = SetTimer(Some(hwnd), 1, 40, None);
         let mut msg = MSG::default();
         loop {
