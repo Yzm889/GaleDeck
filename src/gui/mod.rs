@@ -3,6 +3,8 @@
 pub mod app;
 pub mod args;
 pub mod gdi;
+#[cfg(windows)]
+pub mod instance;
 pub mod render;
 pub mod theme;
 

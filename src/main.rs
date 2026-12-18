@@ -157,14 +157,42 @@ fn launch_gui(raw: &[String]) -> Result<(), String> {
     }
     #[cfg(all(windows, feature = "windows-gui"))]
     if !a.simulate && !gui_process_is_elevated() {
+        // Check before asking for UAC, so launching a second time while the
+        // real instance is already running does not prompt for elevation.
+        if gui::instance::already_running()? {
+            gui::instance::notify_existing_instance();
+            return Ok(());
+        }
         // Real firmware control needs an elevated token. Request it directly
         // from the windowed executable: no console window, no launcher script.
+        // The probe above is released before relaunch; the elevated child
+        // acquires the real guard in the block below.
         return relaunch_gui_elevated().map_err(|e| {
             format!(
                 "需要管理员权限才能启用真实硬件控制。\n\n请在弹出的 Windows“用户帐户控制”窗口选择“是”后重试。\n模拟模式（--simulate）无需管理员权限。\n\n详细信息：{e}"
             )
         });
     }
+    // Hold ownership for the complete GUI lifetime, including a later UAC
+    // relaunch when this process was already elevated. Dropping the guard
+    // closes the kernel mutex; a crash releases it automatically.
+    #[cfg(all(windows, feature = "windows-gui"))]
+    let _instance_guard = match gui::instance::InstanceGuard::acquire()? {
+        Some(guard) => {
+            // A v0.6.1 or older instance has no mutex. Do not let an upgrade
+            // run beside it and fight over firmware or GPU offsets.
+            if gui::instance::legacy_window_present() {
+                drop(guard);
+                gui::instance::notify_existing_instance();
+                return Ok(());
+            }
+            guard
+        }
+        None => {
+            gui::instance::notify_existing_instance();
+            return Ok(());
+        }
+    };
     gui::run(a)
 }
 
