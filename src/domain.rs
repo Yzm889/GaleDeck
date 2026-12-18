@@ -31,16 +31,18 @@ pub enum ScenarioId {
     #[default]
     Balanced,
     Quiet,
-    Saver,
+    Smart,
+    Manual,
     Custom,
 }
 
 impl ScenarioId {
-    pub const ALL: [ScenarioId; 4] = [
-        ScenarioId::GMode,
-        ScenarioId::Balanced,
+    pub const ALL: [ScenarioId; 5] = [
         ScenarioId::Quiet,
-        ScenarioId::Saver,
+        ScenarioId::Balanced,
+        ScenarioId::GMode,
+        ScenarioId::Smart,
+        ScenarioId::Manual,
     ];
 
     pub fn key(self) -> &'static str {
@@ -48,17 +50,25 @@ impl ScenarioId {
             Self::GMode => "gmode",
             Self::Balanced => "balanced",
             Self::Quiet => "quiet",
-            Self::Saver => "saver",
+            Self::Smart => "smart",
+            Self::Manual => "manual",
             Self::Custom => "custom",
         }
     }
 
     pub fn parse(s: &str) -> Option<Self> {
         match s.trim().to_ascii_lowercase().as_str() {
-            "gmode" | "g-mode" | "g" | "turbo" | "极速" => Some(Self::GMode),
-            "balanced" | "balance" | "均衡" => Some(Self::Balanced),
+            "gmode" | "g-mode" | "g mode" | "g" | "turbo" | "极速" | "g模式" => {
+                Some(Self::GMode)
+            }
+            "balanced" | "balance" | "normal" | "均衡" | "正常" => Some(Self::Balanced),
             "quiet" | "silent" | "静音" => Some(Self::Quiet),
-            "saver" | "battery" | "续航" => Some(Self::Saver),
+            // Old saver/battery shortcuts select the replacement adaptive
+            // profile so existing presets and command lines keep working.
+            "smart" | "auto" | "saver" | "battery" | "智能" | "智能模式" | "续航" => {
+                Some(Self::Smart)
+            }
+            "manual" | "手动" | "手动模式" => Some(Self::Manual),
             "custom" | "自定义" => Some(Self::Custom),
             _ => None,
         }
@@ -66,10 +76,11 @@ impl ScenarioId {
 
     pub fn name(self) -> &'static str {
         match self {
-            Self::GMode => "G 极速",
-            Self::Balanced => "均衡",
+            Self::GMode => "G 模式",
+            Self::Balanced => "正常",
             Self::Quiet => "静音",
-            Self::Saver => "续航",
+            Self::Smart => "智能模式",
+            Self::Manual => "手动模式",
             Self::Custom => "自定义",
         }
     }
@@ -77,20 +88,22 @@ impl ScenarioId {
     pub fn english(self) -> &'static str {
         match self {
             Self::GMode => "G MODE",
-            Self::Balanced => "BALANCED",
+            Self::Balanced => "NORMAL",
             Self::Quiet => "QUIET",
-            Self::Saver => "BATTERY",
+            Self::Smart => "SMART",
+            Self::Manual => "MANUAL",
             Self::Custom => "CUSTOM",
         }
     }
 
     pub fn tagline(self) -> &'static str {
         match self {
-            Self::GMode => "CPU 激进、双风扇满转，NVIDIA 驱动调频协同",
-            Self::Balanced => "日常与游戏的甜点，性能与噪声兼顾",
+            Self::GMode => "双风扇满转，CPU/GPU 协同调校",
+            Self::Balanced => "日常办公与娱乐的平衡，性能与噪声兼顾",
             Self::Quiet => "压低睿频与噪声，适合办公、影音与夜间",
-            Self::Saver => "限制功耗与峰值频率，延长离电续航",
-            Self::Custom => "由 GaleDeck 曲线或手动转速接管散热",
+            Self::Smart => "负载前馈 + 温度闭环，按需加速与缓降",
+            Self::Manual => "自定双风扇转速，温度保护仍然生效",
+            Self::Custom => "兼容旧配置的内部模式",
         }
     }
 
@@ -102,13 +115,10 @@ impl ScenarioId {
             // (0xAB) is intentionally not the effective runtime profile: on
             // affected G-series units it does not reliably hold both fans at
             // full speed. `caps.gmode_profile` remains capability metadata.
-            Self::GMode => Some(CUSTOM_PROFILE),
+            Self::GMode | Self::Smart | Self::Manual => Some(CUSTOM_PROFILE),
             Self::Balanced => Some(caps.balanced_profile),
             Self::Quiet => caps
                 .find_profile(&[QUIET_PROFILE])
-                .or(Some(caps.balanced_profile)),
-            Self::Saver => caps
-                .find_profile(&[POWER_SAVER_PROFILE])
                 .or(Some(caps.balanced_profile)),
             Self::Custom => None,
         }
@@ -140,14 +150,9 @@ impl ScenarioId {
                 max_ac: 82,
                 max_dc: 72,
             },
-            Self::Saver => PowerSettings {
-                boost_ac: 0,
-                boost_dc: 0,
-                epp_ac: 100,
-                epp_dc: 100,
-                max_ac: 80,
-                max_dc: 65,
-            },
+            // Smart starts in its daily tier; sustained high load may promote
+            // it to the G performance policy. Manual never overclocks.
+            Self::Smart | Self::Manual => Self::Balanced.power().unwrap_or_default(),
             Self::Custom => return None,
         })
     }
@@ -197,11 +202,26 @@ impl Default for GpuTuning {
     }
 }
 
+/// UI/telemetry projection of the adaptive Smart scenario. The deterministic
+/// controller lives in `crate::smart`.
+#[derive(Clone, Debug, Default)]
+pub struct SmartStatus {
+    /// Exponentially smoothed demand (max of CPU/GPU utilisation, 0–100).
+    pub load_pct: f32,
+    /// Load-driven fan floor before the temperature curve is applied.
+    pub feedforward_pct: u8,
+    /// Sustained high load promoted CPU/GPU tuning to the performance tier.
+    pub performance: bool,
+    /// High-load confirmation or thermal retreat is in progress.
+    pub waiting: bool,
+    pub reason: String,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum FanMode {
     #[default]
     Firmware,
-    Curve,
+    Adaptive,
     Manual,
     /// Custom thermal profile with both fans actively refreshed at 100%.
     Extreme,
@@ -211,7 +231,7 @@ impl FanMode {
     pub fn key(self) -> &'static str {
         match self {
             Self::Firmware => "firmware",
-            Self::Curve => "curve",
+            Self::Adaptive => "smart",
             Self::Manual => "manual",
             Self::Extreme => "extreme",
         }
@@ -219,7 +239,7 @@ impl FanMode {
     pub fn parse(s: &str) -> Option<Self> {
         match s.trim().to_ascii_lowercase().as_str() {
             "firmware" | "auto" | "固件" => Some(Self::Firmware),
-            "curve" | "smart" | "曲线" => Some(Self::Curve),
+            "smart" | "adaptive" | "curve" | "智能" | "曲线" => Some(Self::Adaptive),
             "manual" | "fixed" | "手动" => Some(Self::Manual),
             "extreme" | "gmode" | "g-mode" | "g" => Some(Self::Extreme),
             _ => None,
@@ -228,9 +248,9 @@ impl FanMode {
     pub fn name(self) -> &'static str {
         match self {
             Self::Firmware => "固件托管",
-            Self::Curve => "智能曲线",
+            Self::Adaptive => "智能闭环",
             Self::Manual => "手动定速",
-            Self::Extreme => "G 狂暴满转",
+            Self::Extreme => "G 模式满转",
         }
     }
 }
@@ -504,6 +524,8 @@ pub struct Snapshot {
     pub game_processes: Vec<String>,
     pub auto_delay_ms: u64,
     pub gpu: GpuTuning,
+    /// Present only while the Smart controller owns the fans.
+    pub smart: Option<SmartStatus>,
     pub notice: Option<String>,
 }
 

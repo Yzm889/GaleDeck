@@ -21,9 +21,9 @@ GaleDeck · 游匣性能中枢
                   [--screenshot PNG --exit-after-ms MS --demo-action NAME --demo-history N]
   galedeck status [--json]                 查看设备、温度、风扇、场景与电源状态
   galedeck doctor                          逐项自检固件接口、权限与遥测
-  galedeck scenario <gmode|balanced|quiet|saver>
+  galedeck scenario <quiet|balanced|gmode|smart|manual>   静音 / 正常 / G / 智能 / 手动
   galedeck fan firmware
-  galedeck fan curve [--preset quiet|balanced|performance] [--duties a,b,c,d,e,f]
+  galedeck fan curve [--preset quiet|balanced|performance] [--duties a,b,c,d,e,f]  智能闭环
   galedeck fan manual <cpu%> <gpu%>
   galedeck power [show]
   galedeck power preset <quiet|balanced|gmode|saver>
@@ -556,6 +556,19 @@ fn print_status(s: &Snapshot) {
     println!();
     println!("电源    {}", fmt_power(&s.power));
     print_gpu_line(&s.gpu);
+    if let Some(smart) = &s.smart {
+        println!(
+            "智能    负载 {:.0}% · 前馈 {}% · {} · {}",
+            smart.load_pct,
+            smart.feedforward_pct,
+            if smart.performance {
+                "高性能档"
+            } else {
+                "日常档"
+            },
+            smart.reason
+        );
+    }
     println!(
         "策略    自动托管 {} · 游戏自动 {} · 离电自动 {} · 场景联动电源 {}",
         yesno(s.auto_enabled),
@@ -682,8 +695,22 @@ fn print_json(s: &Snapshot) {
         gt.error.as_ref().map(|x| format!("\"{}\"", json_escape(x))).unwrap_or_else(|| "null".into()),
     );
     let p = &s.power;
+    let smart = s
+        .smart
+        .as_ref()
+        .map(|v| {
+            format!(
+                "{{\"load_percent\":{:.1},\"feedforward_percent\":{},\"performance\":{},\"waiting\":{},\"reason\":\"{}\"}}",
+                v.load_pct,
+                v.feedforward_pct,
+                v.performance,
+                v.waiting,
+                json_escape(&v.reason)
+            )
+        })
+        .unwrap_or_else(|| "null".into());
     println!(
-        "{{\"device\":{{\"vendor\":\"{}\",\"model\":\"{}\",\"bios\":\"{}\",\"backend\":\"{}\",\"admin\":{},\"thermal_api\":{},\"power_api\":{}}},\"telemetry_ok\":{},\"owned\":{},\"rollback_available\":{},\"active_scenario\":{},\"fan_mode\":\"{}\",\"profile_id\":{},\"profile_name\":\"{}\",\"sensors\":[{}],\"fans\":[{}],\"system\":{{\"on_ac\":{},\"battery_percent\":{},\"cpu_usage_percent\":{:.1},\"gpu_util_percent\":{},\"gpu_power_w\":{}}},\"power\":{{\"boost_ac\":{},\"boost_dc\":{},\"epp_ac\":{},\"epp_dc\":{},\"max_ac\":{},\"max_dc\":{}}},\"gpu_tuning\":{},\"auto\":{{\"enabled\":{},\"game\":{},\"battery\":{},\"power_link\":{}}},\"latency_ms\":{},\"error\":{},\"notice\":{}}}",
+        "{{\"device\":{{\"vendor\":\"{}\",\"model\":\"{}\",\"bios\":\"{}\",\"backend\":\"{}\",\"admin\":{},\"thermal_api\":{},\"power_api\":{}}},\"telemetry_ok\":{},\"owned\":{},\"rollback_available\":{},\"active_scenario\":{},\"fan_mode\":\"{}\",\"profile_id\":{},\"profile_name\":\"{}\",\"sensors\":[{}],\"fans\":[{}],\"system\":{{\"on_ac\":{},\"battery_percent\":{},\"cpu_usage_percent\":{:.1},\"gpu_util_percent\":{},\"gpu_power_w\":{}}},\"power\":{{\"boost_ac\":{},\"boost_dc\":{},\"epp_ac\":{},\"epp_dc\":{},\"max_ac\":{},\"max_dc\":{}}},\"gpu_tuning\":{},\"smart\":{},\"auto\":{{\"enabled\":{},\"game\":{},\"battery\":{},\"power_link\":{}}},\"latency_ms\":{},\"error\":{},\"notice\":{}}}",
         json_escape(&caps.vendor), json_escape(&caps.model), json_escape(&caps.bios), json_escape(&caps.backend), caps.admin, caps.thermal_api, caps.power_api,
         s.telemetry_ok, s.owned, s.rollback_available,
         s.active_scenario.map(|x| format!("\"{}\"", x.key())).unwrap_or_else(|| "null".into()),
@@ -694,7 +721,7 @@ fn print_json(s: &Snapshot) {
         s.system.cpu_usage_pct,
         gpu.and_then(|g| g.util_pct).map(|v| format!("{v:.1}")).unwrap_or_else(|| "null".into()),
         gpu.and_then(|g| g.power_w).map(|v| format!("{v:.1}")).unwrap_or_else(|| "null".into()),
-        p.boost_ac, p.boost_dc, p.epp_ac, p.epp_dc, p.max_ac, p.max_dc, gpu_tuning,
+        p.boost_ac, p.boost_dc, p.epp_ac, p.epp_dc, p.max_ac, p.max_dc, gpu_tuning, smart,
         s.auto_enabled, s.auto_game, s.auto_battery, s.power_link, s.latency_ms,
         s.error.as_ref().map(|x| format!("\"{}\"", json_escape(x))).unwrap_or_else(|| "null".into()),
         s.notice.as_ref().map(|x| format!("\"{}\"", json_escape(x))).unwrap_or_else(|| "null".into()),
@@ -873,7 +900,7 @@ fn cmd_scenario(args: &[String]) -> Result<(), String> {
     let name = opts
         .positional
         .first()
-        .ok_or("用法: galedeck scenario <gmode|balanced|quiet|saver>")?;
+        .ok_or("用法: galedeck scenario <gmode|balanced|quiet|smart|manual>")?;
     let id = parse_scenario(name)?;
     let mut session = Session::open(&opts)?;
     session.exec(&[Command::SetScenario(id)])?;
@@ -916,10 +943,10 @@ fn cmd_fan(args: &[String]) -> Result<(), String> {
             } else {
                 let preset = opts.flag("preset").unwrap_or("balanced");
                 let (name, vals): (&str, [u8; 6]) = match preset.to_ascii_lowercase().as_str() {
-                    "quiet" | "silent" | "静音" | "安静" => ("安静", CURVE_QUIET),
-                    "balanced" | "balance" | "均衡" => ("均衡", CURVE_BALANCED),
+                    "quiet" | "silent" | "静音" | "安静" => ("静音", CURVE_QUIET),
+                    "balanced" | "balance" | "均衡" | "正常" => ("正常", CURVE_BALANCED),
                     "performance" | "perf" | "strong" | "强劲" | "性能" => {
-                        ("强劲", CURVE_PERFORMANCE)
+                        ("强冷", CURVE_PERFORMANCE)
                     }
                     _ => return Err(format!("未知曲线预设 `{preset}`")),
                 };
@@ -935,10 +962,10 @@ fn cmd_fan(args: &[String]) -> Result<(), String> {
             );
             session.exec(&[
                 Command::SetCurve { duties, name },
-                Command::SetFanMode(FanMode::Curve),
+                Command::SetFanMode(FanMode::Adaptive),
             ])?;
             let s = session.snap.clone();
-            print_effect(&s, &format!("已启用智能曲线 → {disp}"));
+            print_effect(&s, &format!("已启用智能闭环 → {disp}"));
             for l in session
                 .logs
                 .iter()
@@ -1091,7 +1118,7 @@ fn cmd_auto(args: &[String]) -> Result<(), String> {
         "show" => {
             println!("自动托管: {}", yesno(main));
             println!("游戏自动 G 模式: {}", yesno(game));
-            println!("离电自动续航: {}", yesno(battery));
+            println!("离电自动智能: {}", yesno(battery));
             println!("场景联动电源策略: {}", yesno(s.power_link));
             Ok(())
         }
@@ -1136,7 +1163,7 @@ fn cmd_auto(args: &[String]) -> Result<(), String> {
                 game,
                 battery: v,
             }])?;
-            println!("离电自动续航 → {}", yesno(v));
+            println!("离电自动智能 → {}", yesno(v));
             session.close();
             Ok(())
         }

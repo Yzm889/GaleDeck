@@ -77,7 +77,7 @@ fn draw_hero(app: &mut App, c: &mut Canvas, x: f32, y: f32, w: f32, h: f32, comp
     let s = &app.snap;
     let active = effective_scenario(s);
     let neutral = ScenarioMeta {
-        id: ScenarioId::Custom,
+        id: ScenarioId::Balanced,
         accent: BLUE,
         soft: rgb(24, 42, 61),
         deep: rgb(15, 26, 40),
@@ -260,6 +260,12 @@ fn draw_hero(app: &mut App, c: &mut Canvas, x: f32, y: f32, w: f32, h: f32, comp
         } else {
             " · 转速反馈核验中"
         }
+    } else if let Some(smart) = &s.smart {
+        if smart.performance {
+            " · 高性能档"
+        } else {
+            " · 日常档"
+        }
     } else {
         ""
     };
@@ -283,22 +289,29 @@ fn draw_hero(app: &mut App, c: &mut Canvas, x: f32, y: f32, w: f32, h: f32, comp
 
 fn scenario_blurb(id: ScenarioId) -> &'static str {
     match id {
-        ScenarioId::GMode => "Custom 直驱 · 双风扇满转",
-        ScenarioId::Balanced => "日常均衡 · 智能温控",
-        ScenarioId::Quiet => "低噪优先 · 办公影音",
-        ScenarioId::Saver => "续航优先 · 离电出行",
-        ScenarioId::Custom => "自定义调度",
+        ScenarioId::Quiet => "安静优先 · 办公影音",
+        ScenarioId::Balanced => "日常正常 · 温控均衡",
+        ScenarioId::GMode => "CPU/GPU 调校 · 双风扇满转",
+        ScenarioId::Smart => "负载预判 · 温控闭环",
+        ScenarioId::Manual => "双风扇独立定速",
+        ScenarioId::Custom => "旧版自定义（兼容）",
     }
 }
 
 fn draw_scenario_cards(app: &mut App, c: &mut Canvas, x: f32, y: f32, w: f32, h: f32, _gap: f32) {
     let g = 14.0;
-    let cw = (w - g) / 2.0;
     let ch = (h - g) / 2.0;
+    let top_w = (w - g * 2.0) / 3.0;
+    let bottom_w = (w - g) / 2.0;
     let active = effective_scenario(&app.snap);
     for (idx, id) in ScenarioId::ALL.iter().enumerate() {
-        let bx = x + (idx % 2) as f32 * (cw + g);
-        let by = y + (idx / 2) as f32 * (ch + g);
+        // Three compact cards on top and two wider cards below keeps all five
+        // modes visible at the minimum supported logical window size.
+        let (cw, bx, by) = if idx < 3 {
+            (top_w, x + idx as f32 * (top_w + g), y)
+        } else {
+            (bottom_w, x + (idx - 3) as f32 * (bottom_w + g), y + ch + g)
+        };
         let hit = Hit::Scenario(*id);
         let hovered = app.hover == Some(hit);
         let is_active = active == Some(*id);
@@ -617,7 +630,7 @@ fn draw_live_card(app: &mut App, c: &mut Canvas, x: f32, y: f32, w: f32, h: f32,
 fn draw_auto_card(app: &mut App, c: &mut Canvas, x: f32, y: f32, w: f32, h: f32, compact: bool) {
     card(c, x, y, w, h, 20.0);
     c.text(
-        "智能场景托管",
+        "自动托管策略",
         x + 24.0,
         y + (if compact { 12.0 } else { 15.0 }),
         17.0,
@@ -678,8 +691,8 @@ fn draw_auto_card(app: &mut App, c: &mut Canvas, x: f32, y: f32, w: f32, h: f32,
         ),
         (
             Hit::AutoBattery,
-            "离电自动续航",
-            "用电池时切到续航",
+            "离电自动智能",
+            "用电池时切到智能日常档",
             s.auto_battery,
             CYAN,
         ),

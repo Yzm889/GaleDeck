@@ -92,7 +92,7 @@ fn draw_automation(
             true,
         ),
         (
-            "游戏前台 → G 极速",
+            "游戏前台 → G 模式",
             "仅在接通电源且命中名单时自动启用",
             s.auto_game,
             ORANGE,
@@ -101,8 +101,8 @@ fn draw_automation(
             s.auto_enabled,
         ),
         (
-            "拔电 → 自动续航",
-            "切到电池后进入续航；接回电源恢复均衡",
+            "拔电 → 智能模式",
+            "切到电池后进入智能日常档；接回电源恢复正常",
             s.auto_battery,
             CYAN,
             Icon::Battery,
@@ -111,7 +111,7 @@ fn draw_automation(
         ),
         (
             "联动 Windows 电源策略",
-            "切换场景时同步睿频、EPP 与频率上限",
+            "切换场景或智能档位时同步 CPU 策略与 GPU 调校",
             s.power_link,
             BLUE,
             Icon::Power,
@@ -326,7 +326,7 @@ fn draw_automation(
         .min(GAMES_PER_PAGE);
     if s.game_processes.is_empty() {
         c.text(
-            "名单为空：不会自动进入 G 极速，仍可随时手动启用。",
+            "名单为空：不会自动进入 G 模式，仍可随时手动启用。",
             x + 24.0,
             list_y + 10.0,
             11.0,

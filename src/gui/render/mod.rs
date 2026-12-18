@@ -444,7 +444,8 @@ pub fn effective_scenario(s: &Snapshot) -> Option<ScenarioId> {
     }
     match s.fan_mode {
         FanMode::Extreme => return Some(ScenarioId::GMode),
-        FanMode::Curve | FanMode::Manual => return Some(ScenarioId::Custom),
+        FanMode::Adaptive => return Some(ScenarioId::Smart),
+        FanMode::Manual => return Some(ScenarioId::Manual),
         FanMode::Firmware => {}
     }
     let p = s.thermal.profile_id;
@@ -457,9 +458,8 @@ pub fn effective_scenario(s: &Snapshot) -> Option<ScenarioId> {
     if s.caps.find_profile(&[QUIET_PROFILE]) == Some(p) {
         return Some(ScenarioId::Quiet);
     }
-    if s.caps.find_profile(&[POWER_SAVER_PROFILE]) == Some(p) {
-        return Some(ScenarioId::Saver);
-    }
+    // A bare firmware power-saver profile is not GaleDeck's closed-loop Smart
+    // mode. Do not highlight an owned mode until the worker actually owns it.
     None
 }
 

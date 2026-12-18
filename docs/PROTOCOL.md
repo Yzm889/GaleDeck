@@ -1,6 +1,6 @@
 # GaleDeck 技术说明：AWCC 桥接、NVML 调频、控制编码与状态机
 
-这份文档记录 GaleDeck v0.4.0 实现所依赖的接口、协议边界和关键设计取舍，方便其他游匣型号适配与审阅。
+这份文档记录 GaleDeck v0.5.0 实现所依赖的接口、协议边界和关键设计取舍，方便其他游匣型号适配与审阅。v0.5 在原有五档热策略、CPU 电源与 NVML 调频之上加入五场景模型和智能闭环；底层 AWCC 行协议未变。
 
 ## 1. 为什么需要一层很小的托管桥接
 
@@ -110,7 +110,7 @@ $out = $awcc.InvokeMethod($method, $in, $null)
 - `required_fan_rpm(baseline, Some(ceiling))`：`ceiling` 只接受 `2000..=12000`；若 `baseline >= 90% ceiling`，预期为基线向下 5% 的容差，即不要求已经贴近额定的风扇再“涨 300”；否则预期 `max(80% ceiling, baseline + 300)`。没有有效上限时退为 `baseline + 300`。实际实现用整数运算并饱和处理，避免恶意 WMI 极端值溢出。
 - 进入后约 8 秒核验：每路当前或峰值达到预期则 `fan_verified=true`、`fan_alert=None`，界面称「双扇提速已核验」。若任一低于预期，`fan_alert=Some(说明)`，包含基线与实测峰值、预期，界面标题变红橙色，散热页顶部显示告警。此结论是“该路已对 100% 目标作出预期幅度的提速响应”，不是“实际 RPM 必然等于额定最大值”。
 - 寄存器 boost（`0x0C`）是可被固件接管的附加量，不能替代 RPM 作为结果；本机也不支持读回绝对占空比（`0x06` 返回哨兵）。UI 的实时绿条与目标只是软件请求；RPM、上限与核验状态均来自遥测。
-- 核验不是温度保护。G 极速不因温度降速；92°C 失效安全仅用于曲线 / 手动。每路缺失读数的故障不会伪造成功，遥测/写入错误另按原策略处理。
+- 核验不是温度保护。G 模式不因温度降速；92°C 失效安全用于智能闭环与手动模式。每路缺失读数的故障不会伪造成功，遥测/写入错误另按原策略处理。
 
 ## 4. Windows 处理器电源策略
 
@@ -134,6 +134,19 @@ Rust 侧 `PowerSettings::clamped` 幂等收敛范围，`rollback.ini` 只保存 
 - 写入先读取 previous，再写 GPC 与 MEM；设置后逐项回读并与请求精确比较。若显存写入失败或任一回读不符，尽力写回 previous 并报错；绝不把 Set 返回成功单独当成已生效。成功后才更新 `current/requested/enabled/applied` 与持久偏好。
 - 本机真实 12 秒 CUDA sm_86 整数计算基准：原始 0/0 为 740.35×10⁹ 迭代/秒、平均图形时钟 1915.65 MHz；+120/+300 为 894.98×10⁹、2047.36 MHz，吞吐 **+20.9%**，平均功耗 114.70→121.14 W。短时单机单负载结果，不外推为所有游戏帧率或所有显卡的保证。
 
+### 4.2 五场景与智能闭环
+
+`ScenarioId::{Quiet, Balanced, GMode, Smart, Manual}` 是产品五场景，`Custom` 只作为内部固件热策略值。`awcc_profile`：Quiet→`0xA3`（不支持回退均衡）、Balanced→固件均衡、GMode/Smart/Manual→`0x00`；`FanMode` 对应 `Firmware/Adaptive/Manual/Extreme`，其中 `Adaptive` 是智能闭环，旧 `curve` 是兼容别名。`ScenarioId::power`：G 为 boost 5 / EPP 0 / max 100；正常为 2 / 25 / 100；静音为 0 / 55 / 82；智能日常档与手动为正常值（AC；DC 完整值见 `domain.rs`）。`power_link=false` 时场景切换不写 CPU 电源策略。
+
+智能控制律在 `src/smart.rs` 的 `SmartController`，不访问硬件，所有输入由 Agent 传入：
+
+- 负载需求 `demand=max(CPU%, GPU%)`，任一缺失按 0；先平滑 `load += (demand-load)*(1-exp(-dt/1.5))`，`dt` 限制在 0…5 s。前馈 `floor=round(clamp(30+0.60*load,30,90))`。温度曲线先按每个风扇的控制热区插值，并应用 92°C 硬下限；目标 `desired=max(曲线占空比,floor)`，钳制 30…100。
+- 目标高于当前输出则立即上升；低于当前输出则每实际秒最多下降 `1.5` 个百分点，并不得低于 `desired`。第一采样 `dt=0` 不虚增降速量；占空比按四舍五入写回 u8。实际 EC 写入还受 Agent 的 `SMART_PUMP_WAIT_MS=500 ms` 节流与上次已写目标去重约束，控制律的目标不是保证每 500 ms 都变化。
+- 性能档状态机独立于风扇：进入条件为 `on_ac && !thermal_hold && load>=70 && high_for_s>=2.5`，且持续期间条件消失会重置确认计时。进入后保持，直到 `!on_ac || thermal_hold || load<45` 立即退出。`max_temp>=88°C` 置 `thermal_hold`，只有 `max_temp<=82°C` 才清；解除后要重新完成 2.5 s 高负载确认。
+- `performance_changed` 仅在边沿为 `Some(true/false)`。Agent 的 `apply_smart_tier` 在 `power_link=true` 时向 Backend 写 G 或正常的 AC/DC 完整策略，成功后更新 `power/cfg.power_tuning`；在 `gpu_tuning=true` 且进入时调用 `apply_gpu_tuning` 申请已保存偏移并回读，退出时调用 `release_gpu_offsets`。各写入独立校验并记 Warn，GPU 不可用或失败不撤销已经成功的风扇控制；`performance` 是控制请求档位，GPU 是否真正生效以 `GpuTuning.applied/current/error` 为准。保存配置失败也只告警，不伪称硬件未写入。
+- `SmartStatus` 暴露平滑负载、前馈占空比、performance、waiting 与中文原因，进入 GUI Snapshot 的 `smart` 字段。`run_fan_policy` 仍负责 92°C、温度缺失、Custom 取回、冷却节流与写入失败回退；`fallback_firmware` 与离开智能模式清空 `smart_status/last_smart_at`。每次进入智能模式由 `activate_scenario` 新建控制器并 `reset(&base,demand)`，从日常档重新观察，不继承上一次高温保持或确认计时；首次状态以 `dt=0` 计算，随后按真实经过时间更新。
+- 真机 v0.5 纯 CUDA 负载下观察到约 5.3 s 起驱动回读 +120/+300 并持续到负载结束；负载停止约 3 s 后偏移回到 0/0，而 GUI 仍运行。CPU+GPU 同时满载达到 88°C 时退到日常档、偏移归零，风扇仍由前馈保持在约 90% 目标。该实验验证了策略响应，不构成所有游戏/机器的收益保证。
+
 ## 5. 工作线程与安全状态机
 
 ```text
@@ -150,8 +163,8 @@ Event::{Snapshot, Log, Fatal, Barrier, Stopped}
 - GUI 只负责绘制与发命令；模拟和真实模式共用同一引擎和 `Backend` trait。
 - 启动时探测能力与采样，不把「可调用 `Thermal_Information`」误当成「可写任意风扇」。
 - 首次真实写操作前 `ensure_rollback` 保存原 profile、各风扇 boost（若可读）和电源设置，落盘成功后才继续。
-- 场景切换顺序：保存基线 → 写热策略 → 写电源；部分失败时记录实际状态并允许回滚，UI 以最新遥测为准而非乐观显示。
-- 曲线/手动模式：
+- 场景切换顺序：保存基线 → 写热策略 → 写电源与 GPU 申请（仅 G / 智能高性能档）；部分失败时记录实际状态并允许回滚，UI 以最新遥测为准而非乐观显示。
+- 智能闭环/手动模式：
   - 每次采样后根据热区计算目标；
   - 任一热区 `>= 92°C` 则全部风扇目标 100%，无需等待常规冷却时间；
   - 常规目标周期写入间隔至少 1200 ms，目标未变化不重复写；
@@ -160,7 +173,7 @@ Event::{Snapshot, Log, Fatal, Barrier, Stopped}
     - 外部程序改走 profile → 尝试恢复 Custom 并记日志。
     - 每次实时手动调整是显式用户动作，可以直接写目标；批量命令（如 GUI 拖动结束）在工作线程串行合并执行。
 - G 极速（`FanMode::Extreme`）：每约 320 ms 保活两路 100%，无视普通节流与相同目标跳过；采集 RPM 并更新 3.5 的核验状态；切换均衡停止直驱并交还固件。回归测试 `g_extreme_reapplies_full_fans_and_recovers_drift` 与 `fan_feedback_threshold_scales_with_advertised_ceiling` 覆盖持续重写、夺回漂移 profile、切回均衡与阈值计算。
-- **自动托管**：总开关 `auto_enabled=true` 才运行。每轮先读系统状态，形成上下文键 `(on_ac, game_hit, saver_demand)`；`game_hit` 仅在 AC、`auto_game` 且当前前台进程名匹配名单，`saver_demand` 仅在电池且 `auto_battery`。期望动作为：AC+命中游戏→GMode；否则电池且 `auto_battery`→Saver；否则 AC→Balanced；电池且不启用离电自动→不动硬件。`aligned` 要求场景已是期望且 G 为 Extreme、其他为 Firmware，已正确手调则不写。
+- **自动托管**：总开关 `auto_enabled=true` 才运行。每轮先读系统状态，形成上下文键 `(on_ac, game_hit, saver_demand)`；`game_hit` 仅在 AC、`auto_game` 且当前前台进程名匹配名单，`saver_demand` 仅在电池且 `auto_battery`。期望动作为：AC+命中游戏→GMode；否则电池且 `auto_battery`→Smart；否则 AC→Balanced；电池且不启用离电自动→不动硬件。`aligned` 要求场景已是期望且 G 为 Extreme、其他为 Firmware，已正确手调则不写。
   - 上下文键改变后记录 `auto_pending_since`，界面可显示剩余毫秒；在 `auto_delay_ms` 内不写 EC。键恢复或对齐则取消 pending；同一个键到期只消费一次；动作失败也只记一次，不会规律性重试刷写。
   - 手动 `SetScenario` / 手切曲线等显式动作把 `last_rule_key` 设为**当前**上下文键，因此当前上下文内不被自动规则抢回。只有供电、游戏命中或托管开关构成新键后才重新评估。关闭 `auto_enabled` 清 pending，不覆盖用户当前硬件状态。
   - 自动更改也走 `activate_scenario`，首次接管前照常保存基线、失败回退并记日志；不安装守望进程或服务。
@@ -177,7 +190,7 @@ Event::{Snapshot, Log, Fatal, Barrier, Stopped}
 
 ### 5.2 配置、名单与可移植预设
 
-- `Config` 以手写 INI 持久化，配置文件头部 `v4`。默认 `close_to_tray=true`、`auto_enabled=false`、`auto_game=true`、`auto_battery=true`、`power_link=true`、`auto_delay_ms=3000`、`telemetry_log=true`、`poll_ms=1000`、`gpu_tuning=true`、`gpu_core_mhz=120`、`gpu_mem_mhz=300`。范围：防抖 500–30000 ms、轮询 500–5000 ms、手动 30–100%、GPU 保守范围见 4.1。
+- `Config` 以手写 INI 持久化，配置文件头部 `v5`，旧 v4/v3 配置仍按相同键读取。默认 `close_to_tray=true`、`auto_enabled=false`、`auto_game=true`、`auto_battery=true`、`power_link=true`、`auto_delay_ms=3000`、`telemetry_log=true`、`poll_ms=1000`、`fan_mode=firmware`、`curve_name=正常`、`gpu_tuning=true`、`gpu_core_mhz=120`、`gpu_mem_mhz=300`。`fan_mode=smart|adaptive|curve` 统一解析为 `FanMode::Adaptive`，保存写 `smart`；旧曲线名「均衡」迁移为「正常」。范围：防抖 500–30000 ms、轮询 500–5000 ms、手动 30–100%、GPU 保守范围见 4.1。
 - 默认游戏名单即 README 第 06 节列出的 9 个常见前台 `.exe`。`add_game` 只取最终 basename、长度 ≤120、必须 `.exe` 结尾、不能含逗号 / 控制换行 / `=`；忽略 ASCII 大小写去重。`remove_game` 忽略大小写移除。输入只作为数据保存和比对，不启动、不注入任何游戏进程。
 - `export_preset(path)` 写 UTF-8/ASCII 可读配置，头部 `# GaleDeck preset v1` 与 `preset_version=1`。导出字段为风扇模式、GPU 自动开关与核心 / 显存偏移、曲线名与六节点、手动目标、`power_tuning`、AC/DC 草稿、自动/电源联动、遥测与托盘偏好、防抖、轮询、游戏名单。不导出回滚快照、CSV 历史、机器身份、管理员信息。
 - `import_preset(path)` 仅在用户通过原生文件选择器确认文件后发送：要求版本头与核心键（`fan_mode,curve,manual_cpu,manual_gpu,power_epp_ac` 等），解析为草稿，检查曲线正好 6 节点，范围钳制；无效输入报错并且不改当前配置/硬件。v0.3 旧预设缺少 `gpu_tuning` 时按关闭导入并把偏移归零，避免无意启用超频；新导出总含 GPU 字段。有效后应用到运行配置并保存为当前配置；若调校需要写硬件，首次写入仍按原规则捕获机器基线。文件选择器只返回本地路径，解析器不执行 INI 中的任何代码、不联网、不跟随任意脚本字段。
@@ -191,14 +204,14 @@ Event::{Snapshot, Log, Fatal, Barrier, Stopped}
 - 创建原生顶层窗口与消息循环，采用 Per-Monitor DPI Awareness V2，并处理 `WM_DPICHANGED`。布局使用逻辑 DIP，`Canvas::new_scaled` 在 `round(logical × DPI/96)` 的真实物理像素 PARGB 位图上绘制并用世界变换缩放，使 GDI+ ClearType 抗锯齿输出到原生像素而非放大低分辨率位图。实测 125% 缩放窗口/截图 1800×960，鼠标命中与窗口边框按同一比例换算。
 - 每次重绘先在兼容位图上绘制整帧，再一次性复制到窗口，避免闪烁；仪表环、曲线、滑条、开关都是命中区域，由明确的 `Hit` 枚举驱动，不依赖隐藏控件树。
 - 支持鼠标移动、拖动、滚轮和键盘；滑条拖动实时发命令，但引擎在后台节流与校验。
-- 六页：性能总览、散热工坊、场景中心、性能调校、诊断与日志、自动与预设。`--page` 取值 `home|cooling|scenarios|tuning|diagnostics|rules`，键盘 1–6 切换；`tuning` 左列 CPU、右列 GPU（状态、双滑条、应用 / 还原草稿、G 自动开关、实测证据）。`rules` 页用同一 GDI+ 画布实现四托管开关、防抖 chip、添加文本框、两列可翻页游戏名单和 × 移除、导出/导入预设、驻留与 CSV 开关。文本框只接收当前聚焦输入；文件选择由 `GetSaveFileNameW` / `GetOpenFileNameW` 原生对话框完成，取消不会发导出/导入命令，覆盖保存有系统确认。
+- 六页：性能总览、散热工坊、场景中心、性能调校、诊断与日志、自动与预设。`--page` 取值 `home|cooling|scenarios|tuning|diagnostics|rules`，键盘 1–6 切换；总览五张场景卡（上三下二），场景中心五列卡片；`tuning` 左列 CPU、右列 GPU（状态、双滑条、应用 / 还原草稿、自动应用开关、实测证据）。`cooling` 顶部四控制来源为固件托管/智能闭环/手动定速/G 模式满转，图下显示当前智能档位原因与前馈；实时温度标签给 100% 节点徽标预留净空，避免重叠。`rules` 页用同一 GDI+ 画布实现四托管开关、防抖 chip、添加文本框、两列可翻页游戏名单和 × 移除、导出/导入预设、驻留与 CSV 开关。文本框只接收当前聚焦输入；文件选择由 `GetSaveFileNameW` / `GetOpenFileNameW` 原生对话框完成，取消不会发导出/导入命令，覆盖保存有系统确认。
 - **托盘与退出**：`Shell_NotifyIconW` 注册 info 图标，处理 Explorer 重启的 `TaskbarCreated`、左键双击恢复、右键 `TrackPopupMenuEx`。菜单号与 `WM_COMMAND` 共用 `handle_tray_command`：1001 恢复并前台，1002 发 `Restore` 留在应用，1003 发 `QuitGracefully`。标题栏 X / `WM_CLOSE` 在非模拟且 `close_to_tray=true` 时 `ShowWindow(SW_HIDE)`，只隐藏，不停止 Agent 或桥；否则走退出。退出阶段禁重复入队，显示状态，等 `Event::Stopped` 再由主线程销毁窗口，超时作兜底。窗口销毁调用 `NIM_DELETE`、杀定时器、`PostQuitMessage`，保证不遗留托盘幽灵图标。模拟 / 截图不创建可见托盘副作用。
 - `--screenshot PNG --exit-after-ms MS --demo-action NAME --demo-history N` 用于无人工操作生成文档截图与交互回归；`--demo-action` 也会驱动真实后端，因此真机测试要使用独立数据目录并注意会实际切换硬件。真实截获在保存后走正常退出以交还固件；`--demo-history` 只合成界面历史，不冒充真实测量。真实运行同样可以 `--page` 指定初始页；未模拟且 token 未提升时在创建窗口前用 `ShellExecuteW("runas")` 重新启动自己，保留 Unicode 参数，取消 UAC 只显示提示不写硬件。
 
 ## 7. 可靠性与已知边界
 
 - v0.2.0 已完成真实硬件端到端验收：在提升的桌面会话中以 Medium 完整性标签的原生窗口 Release EXE 进行真实桥接、遥测、场景切换与多秒保活，抓到两路约 4700–4830 RPM。自动化环境若让编译产物继承低级标签，其子 PowerShell 同样降权，ACPI `InvokeMethod` 会被拒绝；应通过正常 UAC 或为测试副本设置合适的完整性标签。其他机器遇到 `Access denied` 时以管理员自检并检查安全软件/占用程序。
-- **退出语义**：v0.3.0 的默认标题栏关闭是隐藏窗口，**不是退出**，Agent、桥与 G 保活继续运行。托盘「交还固件并退出」或关闭驻留策略后的正常退出走 `QuitGracefully`，恢复基线并 `Stopped`，Rust Drop 回收桥；真机实测退出后无进程、基线文件清空，随后固件接管。超时 3 秒兜底、`TerminateProcess`、任务管理器强杀、断电或挂起无法保证恢复，可能保留最后档位，需要重启 GaleDeck 后显式恢复。CLI 短生命周期同样没有持续保活，G 的真实 100% 直驱需要 GUI 进程运行。
+- **退出语义**：v0.3.0 起的默认标题栏关闭是隐藏窗口，**不是退出**，Agent、桥、G 保活与智能闭环继续运行。托盘「交还固件并退出」或关闭驻留策略后的正常退出走 `QuitGracefully`，恢复基线并 `Stopped`，Rust Drop 回收桥；真机实测退出后无进程、基线文件清空，随后固件接管。超时 3 秒兜底、`TerminateProcess`、任务管理器强杀、断电或挂起无法保证恢复，可能保留最后档位或 GPU 偏移，需要重启 GaleDeck 后显式恢复。CLI 短生命周期同样没有持续保活或闭环，G 的真实 100% 直驱、智能模式持续采样与负载后自动回撤需要 GUI 进程运行；CLI `scenario smart` 只完成当下进入与首档应用。
 - ACPI 方法命名空间由厂商固件定义，其他型号可能编码不同；修改适配时优先扩展 `WmiAwcc::connect/probe` 与配置化编码，保持默认固件托管。
 - CPU 使用率来自系统性能计数器，GPU 指标来自 `nvidia-smi` 采样；它们可能与任务管理器瞬时口径略有差异。
 - GPU 调频依赖设备与驱动支持 NVML 接口；可用范围因型号/驱动而异，GaleDeck 只开放保守范围。写成功以驱动回读为准，动态调频仍受功耗、温度与驱动策略影响；短时单机基准不是所有游戏的帧率保证。GPU 偏移失败不阻断散热控制，但强制终止进程或驱动重置后可能保留最后偏移，需显式 `gpu off` / `rollback` 还原。

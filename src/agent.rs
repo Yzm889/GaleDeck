@@ -1,9 +1,10 @@
-﻿//! The single-owner worker thread: all hardware writes, telemetry sampling,
+//! The single-owner worker thread: all hardware writes, telemetry sampling,
 //! automation, rollback and CSV logging live here, never in the UI thread.
 
 use crate::backend::{compute_fan_targets, write_fan_group, Backend};
 use crate::config::{local_times, unix_ms, AppPaths, Config, Rollback};
 use crate::domain::*;
+use crate::smart::{smart_demand, SmartController};
 use std::collections::VecDeque;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
@@ -13,11 +14,14 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 const HISTORY_CAP: usize = 7200;
-const FAN_WRITE_COOLDOWN_MS: u128 = 1200;
+const FAN_WRITE_COOLDOWN_MS: u128 = 850;
 /// The EC lets Custom fan targets decay if they are written only once. During
 /// G Extreme keep both channels refreshed at sub-second cadence. Telemetry
 /// sampling itself takes part of each period, so this is the worker wait.
 const EXTREME_PUMP_WAIT_MS: u64 = 320;
+/// Smart mode samples utilisation and temperature twice per second. Its fan
+/// writes are rate-limited separately by FAN_WRITE_COOLDOWN_MS.
+const SMART_PUMP_WAIT_MS: u64 = 500;
 /// Let the EC spin up before judging its RPM telemetry. The pump keeps running
 /// during this observation window; a failed check never lowers fan commands.
 const FAN_VERIFY_DELAY_MS: u64 = 8_000;
@@ -173,10 +177,10 @@ pub fn spawn_worker(backend: Box<dyn Backend>, paths: AppPaths) -> WorkerHandle 
             loop {
                 // G Extreme is an active keep-alive policy, not a one-shot
                 // duty write. Poll faster while it owns the fans.
-                let wait = if agent.fan_mode == FanMode::Extreme {
-                    Duration::from_millis(EXTREME_PUMP_WAIT_MS)
-                } else {
-                    poll
+                let wait = match agent.fan_mode {
+                    FanMode::Extreme => Duration::from_millis(EXTREME_PUMP_WAIT_MS),
+                    FanMode::Adaptive => Duration::from_millis(SMART_PUMP_WAIT_MS),
+                    _ => poll,
                 };
                 match cmd_rx.recv_timeout(wait) {
                     Ok(Command::Shutdown) | Err(RecvTimeoutError::Disconnected) => break,
@@ -233,6 +237,9 @@ struct Agent {
     gpu: GpuTuning,
     /// Original driver offsets, captured at startup for rollback.
     gpu_base: GpuOffsets,
+    smart: SmartController,
+    smart_status: Option<SmartStatus>,
+    last_smart_at: Option<Instant>,
 }
 
 impl Agent {
@@ -339,6 +346,9 @@ impl Agent {
             csv_failed_logged: false,
             gpu,
             gpu_base,
+            smart: SmartController::default(),
+            smart_status: None,
+            last_smart_at: None,
         })
     }
 
@@ -414,11 +424,8 @@ impl Agent {
                     if let Err(e) = self.save_cfg() {
                         self.log(LogLevel::Warn, e);
                     }
-                    if self.fan_mode == FanMode::Curve {
-                        if let Err(e) = self.apply_curve_now("曲线已更新") {
-                            self.log(LogLevel::Error, e);
-                        }
-                    }
+                    // The Smart loop reads this curve as its temperature floor
+                    // on the next tick; rising demand takes effect immediately.
                 }
                 self.emit_snapshot();
             }
@@ -440,14 +447,14 @@ impl Agent {
                     self.log(
                         LogLevel::Action,
                         format!(
-                            "智能场景已开启：游戏前台 → G 极速；离电 → 续航；插电日常 → 均衡；上下文稳定 {} ms 后切换",
+                            "自动托管已开启：游戏前台 → G 模式；离电 → 智能模式；插电日常 → 正常；上下文稳定 {} ms 后切换",
                             self.cfg.auto_delay_ms
                         ),
                     );
                     // Re-arm so the next policy pass applies the current rule.
                     self.run_automation();
                 } else {
-                    self.log(LogLevel::Info, "智能场景已暂停，当前硬件状态保持不变");
+                    self.log(LogLevel::Info, "自动托管已暂停，当前硬件状态保持不变");
                 }
                 self.emit_snapshot();
             }
@@ -730,41 +737,90 @@ impl Agent {
         let Some(requested_profile) = id.awcc_profile(&self.caps) else {
             return Err(format!("{id} 没有可用的 AWCC 配置"));
         };
-        // G Extreme does not rely on boost offsets in 0xAB: on this platform
-        // that profile can drive the two fans unevenly. Custom (0x00) with
-        // both channels held at 100% is the verified dual-fan full-speed path.
         let extreme = id == ScenarioId::GMode;
-        let profile = if extreme {
+        let adaptive = id == ScenarioId::Smart;
+        let manual = id == ScenarioId::Manual;
+        let custom_fans = extreme || adaptive || manual;
+        let profile = if custom_fans {
             CUSTOM_PROFILE
         } else {
             requested_profile
         };
+        let demand = self.smart_demand_now();
+        let max_t = self.last_thermal.max_temp();
+        let mut initial_smart = None;
+        let pairs = if extreme {
+            self.extreme_targets()
+        } else if manual {
+            self.manual_targets()
+        } else if adaptive {
+            let Some(max_t) = max_t else {
+                return Err("智能模式未启动：温度传感器暂无读数".into());
+            };
+            let base = compute_fan_targets(
+                &self.caps,
+                &self.last_thermal,
+                FanMode::Adaptive,
+                &self.cfg.curve,
+                &self.manual_pairs(),
+            )
+            .unwrap_or_default();
+            if base.is_empty() {
+                return Err("智能模式未启动：未发现可控风扇".into());
+            }
+            let mut controller = SmartController::default();
+            controller.reset(&base, demand);
+            let first = controller.update(0.0, demand, self.last_system.on_ac, max_t, &base);
+            self.smart = controller;
+            initial_smart = Some(first.status);
+            first.targets
+        } else {
+            Vec::new()
+        };
+        if custom_fans && pairs.is_empty() {
+            self.fallback_firmware("未发现可控风扇");
+            return Err(format!("{}未启动：未发现可控风扇", id.name()));
+        }
         self.ensure_rollback()?;
         self.backend
             .set_profile(profile)
             .map_err(|e| format!("切换 AWCC 配置失败：{e}"))?;
         self.last_thermal.profile_id = profile;
-        if extreme {
-            let pairs = self.extreme_targets();
-            if pairs.is_empty() {
-                self.fallback_firmware("未发现可控风扇");
-                return Err("G 极速未启动：未发现可控风扇".into());
-            }
+        if custom_fans {
             if let Err(e) = write_fan_group(self.backend.as_mut(), &self.caps, &pairs) {
-                self.fallback_firmware("G 极速首次写入失败");
-                return Err(format!("G 极速首次写入失败，已回退固件托管：{e}"));
+                self.fallback_firmware("自定义散热首次写入失败");
+                return Err(format!("{}首次写入失败，已回退固件托管：{e}", id.name()));
             }
-            self.fan_mode = FanMode::Extreme;
+            self.fan_mode = if extreme {
+                FanMode::Extreme
+            } else if adaptive {
+                FanMode::Adaptive
+            } else {
+                FanMode::Manual
+            };
             self.targets = pairs.clone();
             self.last_applied = pairs;
             let now = Instant::now();
             self.last_fan_write = Some(now);
-            self.begin_fan_guard(now);
+            if extreme {
+                self.begin_fan_guard(now);
+            } else {
+                self.clear_fan_guard();
+            }
+            if adaptive {
+                self.smart_status = initial_smart;
+                self.last_smart_at = Some(now);
+            } else {
+                self.smart_status = None;
+                self.last_smart_at = None;
+            }
         } else {
             self.fan_mode = FanMode::Firmware;
             self.targets.clear();
             self.last_applied.clear();
             self.last_fan_write = None;
+            self.smart_status = None;
+            self.last_smart_at = None;
             self.clear_fan_guard();
         }
         self.active_scenario = Some(id);
@@ -800,13 +856,13 @@ impl Agent {
             match self.release_gpu_offsets() {
                 Ok(()) if was_applied => {
                     gpu_note = "；GPU 偏移已还原";
-                    self.log(LogLevel::Info, "已退出 G 极速：NVIDIA 核心与显存偏移已还原");
+                    self.log(LogLevel::Info, "已退出 G 模式：NVIDIA 核心与显存偏移已还原");
                 }
                 Ok(()) => {}
                 Err(error) => {
                     self.log(
                         LogLevel::Warn,
-                        format!("退出 G 极速时还原 GPU 偏移失败：{error}"),
+                        format!("退出 G 模式时还原 GPU 偏移失败：{error}"),
                     );
                     gpu_note = "；GPU 偏移还原失败";
                 }
@@ -822,6 +878,10 @@ impl Agent {
                 id.name(),
                 if extreme {
                     "Custom 双风扇 100% 周期保活"
+                } else if adaptive {
+                    "智能闭环（温度曲线 + 负载前馈）接管双风扇"
+                } else if manual {
+                    "手动定速接管双风扇"
                 } else {
                     "固件散热"
                 },
@@ -868,100 +928,21 @@ impl Agent {
     }
 
     fn activate_fan_mode(&mut self, mode: FanMode) -> Result<(), String> {
-        if mode == FanMode::Extreme {
-            return self.activate_scenario(ScenarioId::GMode, "G 极速直驱");
-        }
-        if mode == FanMode::Firmware {
-            let target = self
-                .active_scenario
-                .filter(|s| *s != ScenarioId::Custom)
-                .unwrap_or(ScenarioId::Balanced);
-            return self.activate_scenario(target, "恢复固件托管");
-        }
-        self.ensure_rollback()?;
-        if self.active_scenario == Some(ScenarioId::GMode) {
-            let was_applied = self.gpu.applied;
-            match self.release_gpu_offsets() {
-                Ok(()) if was_applied => {
-                    self.log(LogLevel::Info, "已离开 G 极速：NVIDIA 核心与显存偏移已还原");
-                }
-                Ok(()) => {}
-                Err(error) => {
-                    self.log(
-                        LogLevel::Warn,
-                        format!("离开 G 极速时还原 GPU 偏移失败：{error}"),
-                    );
-                }
+        match mode {
+            FanMode::Extreme => self.activate_scenario(ScenarioId::GMode, "G 模式满转"),
+            FanMode::Adaptive => self.activate_scenario(ScenarioId::Smart, "智能闭环"),
+            FanMode::Manual => self.activate_scenario(ScenarioId::Manual, "手动定速"),
+            FanMode::Firmware => {
+                let target = match self.active_scenario {
+                    Some(id @ (ScenarioId::Balanced | ScenarioId::Quiet)) => id,
+                    _ => ScenarioId::Balanced,
+                };
+                self.activate_scenario(target, "恢复固件托管")
             }
         }
-        if let Err(e) = self.backend.set_profile(CUSTOM_PROFILE) {
-            return Err(format!("切换到 AWCC Custom 失败：{e}"));
-        }
-        self.last_thermal.profile_id = CUSTOM_PROFILE;
-        let pairs = match mode {
-            FanMode::Manual => self.manual_targets(),
-            FanMode::Curve => {
-                if self.last_thermal.max_temp().is_none() {
-                    self.fallback_firmware("没有可用的温度传感器读数");
-                    return Err("无法启用曲线：温度传感器无读数，已回退固件托管".into());
-                }
-                compute_fan_targets(
-                    &self.caps,
-                    &self.last_thermal,
-                    FanMode::Curve,
-                    &self.cfg.curve,
-                    &self.manual_pairs(),
-                )
-                .unwrap_or_default()
-            }
-            FanMode::Firmware | FanMode::Extreme => unreachable!(),
-        };
-        if pairs.is_empty() {
-            self.fallback_firmware("没有可用风扇");
-            return Err("无法启用散热方案：未发现可控风扇".into());
-        }
-        if let Err(e) = write_fan_group(self.backend.as_mut(), &self.caps, &pairs) {
-            self.fallback_firmware("风扇写入失败");
-            return Err(format!("写入风扇失败，已回退固件托管：{e}"));
-        }
-        self.fan_mode = mode;
-        self.active_scenario = Some(ScenarioId::Custom);
-        self.owned = true;
-        self.targets = pairs.clone();
-        self.last_applied = pairs;
-        self.last_fan_write = Some(Instant::now());
-        self.missing_temp_ticks = 0;
-        self.failsafe_active = false;
-        self.last_rule_key = self.current_rule_key();
-        self.clear_fan_guard();
-        self.cfg.fan_mode = mode;
-        if let Err(e) = self.save_cfg() {
-            self.log(LogLevel::Warn, e);
-        }
-        self.log(
-            LogLevel::Good,
-            match mode {
-                FanMode::Curve => format!(
-                    "智能曲线已接管（{}）：CPU {}% · GPU {}%，安全阈值 {}°C",
-                    self.cfg.curve_name,
-                    self.targets.first().map(|t| t.1).unwrap_or(0),
-                    self.targets
-                        .get(1)
-                        .map(|t| t.1)
-                        .unwrap_or(self.targets[0].1),
-                    FAILSAFE_TEMP_C as u32
-                ),
-                FanMode::Manual => format!(
-                    "手动定速已接管：CPU {}% · GPU {}%（AWCC 已切换至 Custom）",
-                    self.cfg.manual_cpu, self.cfg.manual_gpu
-                ),
-                FanMode::Firmware | FanMode::Extreme => unreachable!(),
-            },
-        );
-        Ok(())
     }
-
     fn fallback_firmware(&mut self, reason: &str) {
+        let was_smart = self.active_scenario == Some(ScenarioId::Smart);
         let _ = self.backend.set_profile(self.caps.balanced_profile);
         if let Err(error) = self.release_gpu_offsets() {
             self.log(
@@ -976,47 +957,146 @@ impl Agent {
         self.last_applied.clear();
         self.failsafe_active = false;
         self.clear_fan_guard();
+        self.smart_status = None;
+        self.last_smart_at = None;
+        self.smart = SmartController::default();
         self.pending_rule = None;
         self.auto_pending = None;
         self.cfg.fan_mode = FanMode::Firmware;
+        if was_smart && self.cfg.power_link {
+            if let Some(p) = ScenarioId::Balanced.power() {
+                match self.backend.write_power(&p) {
+                    Ok(()) => {
+                        self.power = p.clone();
+                        self.power_ok = true;
+                        self.cfg.power_tuning = p;
+                    }
+                    Err(error) => self.log(
+                        LogLevel::Warn,
+                        format!("安全回退恢复日常 CPU 策略失败：{error}"),
+                    ),
+                }
+            }
+        }
         let _ = self.save_cfg();
         self.log(
             LogLevel::Error,
-            format!("安全回退：{reason}；已交还固件托管并切到均衡配置"),
+            format!("安全回退：{reason}；已交还固件托管并切到正常配置"),
         );
     }
 
-    fn apply_curve_now(&mut self, reason: &str) -> Result<(), String> {
-        if self.last_thermal.max_temp().is_none() {
-            self.missing_temp_ticks += 1;
-            if self.missing_temp_ticks >= 2 {
-                self.fallback_firmware("连续两次未读到温度");
+    fn smart_demand_now(&self) -> f32 {
+        smart_demand(
+            self.last_system.cpu_usage_pct,
+            self.last_system.gpu.as_ref().and_then(|g| g.util_pct),
+        )
+    }
+
+    /// Apply the requested Smart performance tier. The controller's decision
+    /// is only a request: GPU changes are NVML read-back verified, power writes
+    /// are checked by the backend, and failures are logged without hiding the
+    /// actual driver state.
+    fn apply_smart_tier(&mut self, performance: bool) {
+        let mut notes = Vec::new();
+        if self.cfg.power_link {
+            let policy = if performance {
+                ScenarioId::GMode.power()
+            } else {
+                ScenarioId::Balanced.power()
+            };
+            if let Some(p) = policy {
+                match self.backend.write_power(&p) {
+                    Ok(()) => {
+                        self.power = p.clone();
+                        self.power_ok = true;
+                        self.cfg.power_tuning = p;
+                        notes.push(if performance {
+                            "CPU 策略 → 激进"
+                        } else {
+                            "CPU 策略 → 日常"
+                        });
+                    }
+                    Err(error) => self.log(
+                        LogLevel::Warn,
+                        format!("智能模式更新 CPU 电源策略失败：{error}"),
+                    ),
+                }
             }
-            return Err("温度传感器暂无读数，等待下一次采样".into());
         }
-        let pairs = compute_fan_targets(
+        if performance {
+            if self.cfg.gpu_tuning {
+                let (core, mem) = (self.cfg.gpu_core_mhz, self.cfg.gpu_mem_mhz);
+                match self.apply_gpu_tuning(true, core, mem) {
+                    Ok(()) => notes.push("GPU 偏移已回读确认"),
+                    Err(error) => {
+                        self.log(LogLevel::Warn, format!("智能模式 GPU 加速未生效：{error}"))
+                    }
+                }
+            }
+        } else {
+            let was_applied = self.gpu.applied;
+            match self.release_gpu_offsets() {
+                Ok(()) if was_applied => notes.push("GPU 偏移已还原"),
+                Ok(()) => {}
+                Err(error) => self.log(
+                    LogLevel::Warn,
+                    format!("智能模式退出高性能档时还原 GPU 偏移失败：{error}"),
+                ),
+            }
+        }
+        if let Err(error) = self.save_cfg() {
+            self.log(LogLevel::Warn, error);
+        }
+        self.log(
+            LogLevel::Action,
+            format!(
+                "智能模式{}：{}{}",
+                if performance {
+                    "进入高性能档"
+                } else {
+                    "回到日常档"
+                },
+                if notes.is_empty() {
+                    "仅调整散热，未修改 CPU/GPU 调校"
+                } else {
+                    notes[0]
+                },
+                if notes.len() > 1 {
+                    format!("；{}", notes[1])
+                } else {
+                    String::new()
+                }
+            ),
+        );
+    }
+
+    fn smart_targets(&mut self, max_t: f32) -> Vec<(u8, u8)> {
+        let now = Instant::now();
+        let dt = self
+            .last_smart_at
+            .map(|t| now.saturating_duration_since(t).as_secs_f32())
+            .unwrap_or(0.0);
+        self.last_smart_at = Some(now);
+        let demand = self.smart_demand_now();
+        let base = compute_fan_targets(
             &self.caps,
             &self.last_thermal,
-            FanMode::Curve,
+            FanMode::Adaptive,
             &self.cfg.curve,
             &self.manual_pairs(),
         )
-        .ok_or("无法计算曲线目标")?;
-        if pairs == self.last_applied && self.last_thermal.profile_id == CUSTOM_PROFILE {
-            return Ok(());
+        .unwrap_or_default();
+        if base.is_empty() {
+            return Vec::new();
         }
-        if self.last_thermal.profile_id != CUSTOM_PROFILE {
-            self.backend
-                .set_profile(CUSTOM_PROFILE)
-                .map_err(|e| format!("固件配置偏离 Custom，重新切换失败：{e}"))?;
-            self.last_thermal.profile_id = CUSTOM_PROFILE;
+        let update = self
+            .smart
+            .update(dt, demand, self.last_system.on_ac, max_t, &base);
+        self.smart_status = Some(update.status);
+        if let Some(performance) = update.performance_changed {
+            self.apply_smart_tier(performance);
         }
-        write_fan_group(self.backend.as_mut(), &self.caps, &pairs)
-            .map_err(|e| format!("{reason} 写入失败：{e}"))?;
-        self.targets = pairs.clone();
-        self.last_applied = pairs;
-        self.last_fan_write = Some(Instant::now());
-        Ok(())
+        update.targets
     }
 
     fn run_fan_policy(&mut self) {
@@ -1051,14 +1131,7 @@ impl Agent {
         }
         self.failsafe_active = hot;
         let pairs = match self.fan_mode {
-            FanMode::Curve => compute_fan_targets(
-                &self.caps,
-                &self.last_thermal,
-                FanMode::Curve,
-                &self.cfg.curve,
-                &self.manual_pairs(),
-            )
-            .unwrap_or_default(),
+            FanMode::Adaptive => self.smart_targets(max_t),
             FanMode::Manual => self.manual_targets(),
             FanMode::Firmware | FanMode::Extreme => return,
         };
@@ -1067,6 +1140,9 @@ impl Agent {
             .map(|t| t.elapsed().as_millis() >= FAN_WRITE_COOLDOWN_MS)
             .unwrap_or(true);
         if pairs.is_empty() {
+            if self.fan_mode == FanMode::Adaptive {
+                self.fallback_firmware("智能模式未发现可控风扇");
+            }
             return;
         }
         if self.last_thermal.profile_id != CUSTOM_PROFILE {
@@ -1272,7 +1348,7 @@ impl Agent {
             ));
         }
         if self.cfg.auto_battery && !on_ac {
-            parts.push("SAVER".into());
+            parts.push("BATTERY".into());
         }
         Some(parts.join("|"))
     }
@@ -1310,7 +1386,7 @@ impl Agent {
                 format!("检测到游戏 {} 在前台", game.unwrap_or_default()),
             )
         } else if !on_ac && self.cfg.auto_battery {
-            (Some(ScenarioId::Saver), "已切换为电池供电".to_string())
+            (Some(ScenarioId::Smart), "已切换为电池供电".to_string())
         } else if on_ac {
             (
                 Some(ScenarioId::Balanced),
@@ -1330,6 +1406,7 @@ impl Agent {
         let aligned = self.active_scenario == Some(id)
             && match id {
                 ScenarioId::GMode => self.fan_mode == FanMode::Extreme,
+                ScenarioId::Smart => self.fan_mode == FanMode::Adaptive,
                 _ => self.fan_mode == FanMode::Firmware,
             };
         if aligned {
@@ -1599,9 +1676,9 @@ impl Agent {
             "{} 调校 · {} 条游戏规则 · 自动托管 {}",
             match imported.fan_mode {
                 FanMode::Firmware => "固件",
-                FanMode::Curve => "智能曲线",
+                FanMode::Adaptive => "智能闭环",
                 FanMode::Manual => "手动定速",
-                FanMode::Extreme => "G 狂暴",
+                FanMode::Extreme => "G 模式",
             },
             imported.game_processes.len(),
             if imported.auto_enabled { "开" } else { "关" }
@@ -1616,7 +1693,7 @@ impl Agent {
         self.auto_pending = None;
         let mut problems = Vec::new();
         let fan_result = match imported_mode {
-            FanMode::Firmware => self.activate_scenario(ScenarioId::Balanced, "导入预设：固件均衡"),
+            FanMode::Firmware => self.activate_scenario(ScenarioId::Balanced, "导入预设：固件正常"),
             mode => self.activate_fan_mode(mode),
         };
         if let Err(e) = fan_result {
@@ -1633,6 +1710,9 @@ impl Agent {
         if let Err(e) = self.save_cfg() {
             problems.push(format!("保存配置：{e}"));
         }
+        // An explicit import is a manual choice in the current power/game
+        // context. Only a later context transition may trigger auto rules.
+        self.last_rule_key = self.current_rule_key();
         if problems.is_empty() {
             self.log(
                 LogLevel::Good,
@@ -1746,6 +1826,9 @@ impl Agent {
                     self.failsafe_active = false;
                     self.last_rule_key = None;
                     self.clear_fan_guard();
+                    self.smart_status = None;
+                    self.last_smart_at = None;
+                    self.smart = SmartController::default();
                     self.pending_rule = None;
                     self.auto_pending = None;
                     self.cfg.auto_enabled = false;
@@ -1852,6 +1935,7 @@ impl Agent {
             game_processes: self.cfg.game_processes.clone(),
             auto_delay_ms: self.cfg.auto_delay_ms,
             gpu: self.gpu.clone(),
+            smart: self.smart_status.clone(),
             notice: None,
         };
         let _ = self.tx.send(Event::Snapshot(Box::new(snap)));
@@ -1936,7 +2020,7 @@ mod tests {
         a.tick();
         a.handle(Command::SetManualFans { cpu: 72, gpu: 64 });
         assert_eq!(a.fan_mode, FanMode::Manual);
-        assert_eq!(a.active_scenario, Some(ScenarioId::Custom));
+        assert_eq!(a.active_scenario, Some(ScenarioId::Manual));
         assert_eq!(a.last_thermal.profile_id, CUSTOM_PROFILE);
         assert_eq!(a.targets, vec![(50, 72), (51, 64)]);
         a.tick();
@@ -1951,11 +2035,15 @@ mod tests {
     fn curve_mode_reacts_to_temperature_and_clamps() {
         let (mut a, _rx) = make_agent("curve");
         a.tick();
-        a.activate_fan_mode(FanMode::Curve).unwrap();
-        assert_eq!(a.fan_mode, FanMode::Curve);
+        a.activate_fan_mode(FanMode::Adaptive).unwrap();
+        assert_eq!(a.fan_mode, FanMode::Adaptive);
         assert_eq!(a.last_thermal.profile_id, CUSTOM_PROFILE);
         let expected = eval_curve(&a.cfg.curve, a.last_thermal.sensor(257).unwrap());
-        assert_eq!(a.targets[0], (50, expected));
+        assert_eq!(a.active_scenario, Some(ScenarioId::Smart));
+        assert!(a.smart_status.is_some());
+        // The temperature curve is the floor; measured demand may add more
+        // airflow immediately through feed-forward.
+        assert!(a.targets[0].1 >= expected && a.targets[0].1 <= 100);
         // Very low, dangerous manual commands must still clamp to 30%.
         a.handle(Command::SetManualFans { cpu: 1, gpu: 0 });
         assert_eq!(a.last_applied, vec![(50, 30), (51, 30)]);
@@ -1978,7 +2066,8 @@ mod tests {
                 },
             ],
         };
-        let out = compute_fan_targets(&caps, &thermal, FanMode::Curve, &CURVE_QUIET, &[]).unwrap();
+        let out =
+            compute_fan_targets(&caps, &thermal, FanMode::Adaptive, &CURVE_QUIET, &[]).unwrap();
         assert_eq!(out, vec![(50, 100), (51, 100)]);
     }
 
@@ -2059,7 +2148,7 @@ mod tests {
             duties: duties.clone(),
             name: "test".into()
         }));
-        assert!(worker.send(Command::SetFanMode(FanMode::Curve)));
+        assert!(worker.send(Command::SetFanMode(FanMode::Adaptive)));
         assert!(worker.send(Command::Tick));
         assert!(worker.send(Command::Barrier { id: 7 }));
         let mut latest: Option<Snapshot> = None;
@@ -2077,8 +2166,9 @@ mod tests {
         assert!(synced, "barrier ack");
         let snap = latest.expect("updated snapshot");
         assert!(snap.seq > first_seq);
-        assert_eq!(snap.fan_mode, FanMode::Curve);
-        assert_eq!(snap.active_scenario, Some(ScenarioId::Custom));
+        assert_eq!(snap.fan_mode, FanMode::Adaptive);
+        assert_eq!(snap.active_scenario, Some(ScenarioId::Smart));
+        assert!(snap.smart.is_some());
         assert!(snap.owned && snap.rollback_available);
         assert_eq!(snap.curve, duties);
         assert_eq!(snap.targets.len(), 2);
@@ -2175,7 +2265,7 @@ mod tests {
             *since = Instant::now() - Duration::from_millis(100);
         }
         a.run_automation();
-        assert_eq!(a.active_scenario, Some(ScenarioId::Saver));
+        assert_eq!(a.active_scenario, Some(ScenarioId::Smart));
     }
 
     #[test]
@@ -2370,5 +2460,81 @@ mod tests {
         assert!(!a.cfg.gpu_tuning && !a.gpu.applied);
         assert_eq!(a.fan_mode, FanMode::Extreme);
         assert_eq!(a.backend.read_gpu_offsets().unwrap(), GpuOffsets::default());
+    }
+
+    #[test]
+    fn smart_mode_adapts_fans_and_promotes_and_releases_tuning_with_load() {
+        let (mut a, _rx) = make_agent("smart-closed-loop");
+        a.tick();
+        a.activate_scenario(ScenarioId::Smart, "test").unwrap();
+        assert_eq!(a.active_scenario, Some(ScenarioId::Smart));
+        assert_eq!(a.fan_mode, FanMode::Adaptive);
+        assert_eq!(a.last_thermal.profile_id, CUSTOM_PROFILE);
+        assert_eq!(a.power.boost_ac, 2);
+        assert!(!a.gpu.applied);
+
+        // Simulate a sustained heavy CPU+GPU workload with deterministic 1 s
+        // controller steps. Three seconds crosses the 2.5 s confirmation
+        // window and must apply verified CPU/GPU tuning as well as more airflow.
+        a.last_system.cpu_usage_pct = 95.0;
+        if let Some(gpu) = a.last_system.gpu.as_mut() {
+            gpu.util_pct = Some(95.0);
+        }
+        a.smart.reset(&[(50, 30), (51, 30)], 0.0);
+        a.targets = vec![(50, 30), (51, 30)];
+        let quiet_duty = a.targets[0].1;
+        let mut smart_targets = a.targets.clone();
+        for _ in 0..6 {
+            a.last_smart_at = Some(Instant::now() - Duration::from_secs(1));
+            smart_targets = a.smart_targets(60.0);
+        }
+        let status = a.smart_status.clone().expect("smart status");
+        assert!(status.performance, "{}", status.reason);
+        assert!(smart_targets[0].1 > quiet_duty);
+        assert_eq!(a.power.boost_ac, 5);
+        assert_eq!(a.power.epp_ac, 0);
+        assert!(a.gpu.applied);
+        assert_eq!(a.gpu.current, a.gpu.requested);
+        assert!(a.rollback_captured);
+
+        // Low load exits promotion immediately (after filtering), restores
+        // driver offsets and normal CPU policy, but fans decay smoothly.
+        a.last_system.cpu_usage_pct = 0.0;
+        if let Some(gpu) = a.last_system.gpu.as_mut() {
+            gpu.util_pct = Some(0.0);
+        }
+        let hot_duty = smart_targets[0].1;
+        for _ in 0..2 {
+            a.last_smart_at = Some(Instant::now() - Duration::from_secs(1));
+            smart_targets = a.smart_targets(60.0);
+        }
+        let status = a.smart_status.clone().expect("smart status");
+        assert!(!status.performance, "{}", status.reason);
+        assert_eq!(a.power.boost_ac, 2);
+        assert!(!a.gpu.applied);
+        assert_eq!(a.gpu.current, GpuOffsets::default());
+        assert!(smart_targets[0].1 < hot_duty);
+        assert!(smart_targets[0].1 >= 30);
+
+        // Battery always exits the boosted tier even under full load.
+        a.last_system.cpu_usage_pct = 95.0;
+        if let Some(gpu) = a.last_system.gpu.as_mut() {
+            gpu.util_pct = Some(95.0);
+        }
+        for _ in 0..6 {
+            a.last_smart_at = Some(Instant::now() - Duration::from_secs(1));
+            let _ = a.smart_targets(60.0);
+        }
+        assert!(a.smart_status.as_ref().unwrap().performance);
+        assert!(a.gpu.applied);
+        a.last_system.on_ac = false;
+        a.last_smart_at = Some(Instant::now() - Duration::from_secs(1));
+        smart_targets = a.smart_targets(60.0);
+        let status = a.smart_status.clone().expect("smart status");
+        assert!(!status.performance);
+        assert!(status.reason.contains("电池供电"));
+        assert!(!a.gpu.applied);
+        assert_eq!(a.power.boost_ac, 2);
+        assert!(smart_targets[0].1 >= 30);
     }
 }

@@ -221,7 +221,7 @@ impl App {
             fatal: None,
             toast: None,
             curve_draft: CURVE_BALANCED.to_vec(),
-            curve_name: "均衡".into(),
+            curve_name: "正常".into(),
             manual_draft: [58, 58],
             manual_dirty: false,
             power_draft: PowerSettings::default(),
@@ -666,7 +666,7 @@ impl App {
                     duties: self.curve_draft.clone(),
                     name: self.curve_name.clone(),
                 });
-                self.send(Command::SetFanMode(FanMode::Curve));
+                self.send(Command::SetFanMode(FanMode::Adaptive));
             }
             Hit::Slider(id) => {
                 self.drag = Some(id);
@@ -1344,11 +1344,11 @@ fn drag_of(hit: Hit) -> Option<SliderId> {
 
 fn curve_name_for(curve: &[u8]) -> String {
     if curve == CURVE_QUIET {
-        "安静".into()
+        "静音".into()
     } else if curve == CURVE_BALANCED {
-        "均衡".into()
+        "正常".into()
     } else if curve == CURVE_PERFORMANCE {
-        "强劲".into()
+        "强冷".into()
     } else {
         "自定义".into()
     }
@@ -1447,6 +1447,7 @@ fn placeholder_snapshot() -> Snapshot {
             enabled: true,
             ..GpuTuning::default()
         },
+        smart: None,
         notice: None,
     }
 }
@@ -1456,13 +1457,13 @@ fn demo_commands(action: &str) -> Vec<Command> {
         "gmode" | "g-mode" | "g" => vec![Command::SetScenario(ScenarioId::GMode)],
         "balanced" | "profile" | "home" => vec![Command::SetScenario(ScenarioId::Balanced)],
         "quiet" => vec![Command::SetScenario(ScenarioId::Quiet)],
-        "saver" => vec![Command::SetScenario(ScenarioId::Saver)],
+        "smart" | "saver" => vec![Command::SetScenario(ScenarioId::Smart)],
         "curve" => vec![
             Command::SetCurve {
                 duties: CURVE_BALANCED.to_vec(),
-                name: "均衡".into(),
+                name: "正常".into(),
             },
-            Command::SetFanMode(FanMode::Curve),
+            Command::SetFanMode(FanMode::Adaptive),
         ],
         "manual" => vec![Command::SetManualFans { cpu: 66, gpu: 58 }],
         "auto" => vec![Command::SetAuto {

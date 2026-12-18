@@ -78,7 +78,7 @@ impl Default for Config {
             manual_cpu: 60,
             manual_gpu: 60,
             curve: CURVE_BALANCED.to_vec(),
-            curve_name: "均衡".into(),
+            curve_name: "正常".into(),
             power_tuning: ScenarioId::Balanced.power().unwrap_or_default(),
             gpu_tuning: true,
             gpu_core_mhz: GPU_DEFAULT_CORE_MHZ,
@@ -171,6 +171,10 @@ impl Config {
         if let Some(v) = kv.get("curve_name") {
             cfg.curve_name = v.clone();
         }
+        // "均衡" was the old label of the same balanced six-point curve.
+        if cfg.curve_name == "均衡" && cfg.curve == CURVE_BALANCED {
+            cfg.curve_name = "正常".into();
+        }
         if let Some(v) = kv.get("poll_ms").and_then(|v| v.parse::<u64>().ok()) {
             cfg.poll_ms = v.clamp(500, 5000);
         }
@@ -210,7 +214,7 @@ impl Config {
         let header = if preset {
             "# GaleDeck preset v1\npreset_version=1\n"
         } else {
-            "# GaleDeck configuration v4\n"
+            "# GaleDeck configuration v5\n"
         };
         format!(
             "{header}auto_enabled={}\nauto_game={}\nauto_battery={}\nauto_delay_ms={}\npower_link={}\ntelemetry_log={}\nclose_to_tray={}\n\

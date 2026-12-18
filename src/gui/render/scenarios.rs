@@ -21,9 +21,10 @@ pub fn render(app: &mut App, c: &mut Canvas, area: Area) {
     };
     header_status(app, c, &area, &mode_title, mode_col, 0.0, area.y - 2.0);
 
-    let gap = 14.0;
+    let gap = 12.0;
     let top = area.y + hh;
-    let cw = (area.w - gap * 3.0) / 4.0;
+    // Five first-class scenarios share one row; no card is hidden off-screen.
+    let cw = (area.w - gap * 4.0) / 5.0;
     let ch = if compact { 140.0 } else { 152.0 };
     for (i, sid) in ScenarioId::ALL.iter().enumerate() {
         let sx = area.x + i as f32 * (cw + gap);
@@ -244,10 +245,17 @@ fn draw_detail_card(app: &mut App, c: &mut Canvas, x: f32, y: f32, w: f32, h: f3
     let mut tgt_detail = String::new();
     match sel.awcc_profile(&s.caps) {
         Some(CUSTOM_PROFILE) => {
-            tgt = "Custom · 0x00（GaleDeck 直驱）".into();
+            tgt = match sel {
+                ScenarioId::Smart => "Custom · 0x00（智能闭环）".into(),
+                ScenarioId::Manual => "Custom · 0x00（手动定速）".into(),
+                _ => "Custom · 0x00（GaleDeck 直驱）".into(),
+            };
             tgt_ok = true;
-            tgt_detail =
-                "热策略切为 Custom；GaleDeck 以 100% 占空比周期刷新双风扇，防止固件回落。".into();
+            tgt_detail = match sel {
+                ScenarioId::Smart => "热策略切为 Custom；六点曲线是温度下限，智能模式再按 CPU/GPU 负载提前增风、缓降，并按需切换性能档。".into(),
+                ScenarioId::Manual => "热策略切为 Custom；双风扇按手动占空比定速，温度保护仍可强制满转。".into(),
+                _ => "热策略切为 Custom；GaleDeck 以 100% 占空比周期刷新双风扇，防止固件回落。".into(),
+            };
         }
         Some(id) => {
             let known = s.caps.profiles.iter().any(|p| p.id == id);
@@ -255,7 +263,7 @@ fn draw_detail_card(app: &mut App, c: &mut Canvas, x: f32, y: f32, w: f32, h: f3
             tgt = format!("{n} · 0x{id:02X} ({en})");
             tgt_ok = known;
             if !known {
-                tgt_detail = format!("固件未报告 0x{id:02X}，将回退到可用的均衡配置");
+                tgt_detail = format!("固件未报告 0x{id:02X}，将回退到可用的正常配置");
             } else if id == s.caps.balanced_profile && sel != ScenarioId::Balanced {
                 tgt_detail = "该机型未提供此专用档位，实际复用固件均衡档".into();
             }
@@ -263,7 +271,7 @@ fn draw_detail_card(app: &mut App, c: &mut Canvas, x: f32, y: f32, w: f32, h: f3
         None => {
             tgt = "Custom 0x00 · 由 GaleDeck 接管风扇".into();
             tgt_ok = true;
-            tgt_detail = "热策略已切换到自定义，风扇由本机六点曲线或手动占空比驱动。".into();
+            tgt_detail = "热策略已切换到自定义，风扇由本机智能闭环或手动占空比驱动。".into();
         }
     }
     let box_w = (w - 48.0 - 12.0) / 2.0;
@@ -390,7 +398,7 @@ fn draw_detail_card(app: &mut App, c: &mut Canvas, x: f32, y: f32, w: f32, h: f3
             LEFT,
         );
         c.text(
-            "风扇由散热工坊的智能曲线或手动定速接管；如需自定义睿频与 EPP，请前往电源调校页面。",
+            "风扇由散热工坊的智能闭环或手动定速接管；如需自定义睿频与 EPP，请前往电源调校页面。",
             x + 40.0,
             rows_y + 35.0,
             10.4,
@@ -408,7 +416,12 @@ fn draw_detail_card(app: &mut App, c: &mut Canvas, x: f32, y: f32, w: f32, h: f3
         let note = if !tgt_detail.is_empty() {
             tgt_detail.clone()
         } else if sel == ScenarioId::GMode {
-            "G 极速以 Custom 热策略直驱双风扇 100% 满转并周期保活，同时拉高睿频档位、降低 EPP；建议接通电源。".into()
+            "G 模式以 Custom 热策略直驱双风扇 100% 满转并周期保活，同时联动 CPU 与 NVIDIA 调校；建议接通电源。".into()
+        } else if sel == ScenarioId::Smart {
+            "智能模式日常按负载提前增风并平滑缓降；接通电源且持续高负载时，自动进入 CPU/GPU 高性能档，负载回落、离电或高温时还原。".into()
+        } else if sel == ScenarioId::Manual {
+            "手动模式不主动调整 CPU/GPU 频率与功耗；双风扇按设定占空比运行，温度保护始终优先。"
+                .into()
         } else if sel == ScenarioId::Custom {
             "自定义模式由 GaleDeck 直接驱动风扇，可前往散热工坊调整六点曲线或手动占空比。".into()
         } else {
@@ -494,8 +507,8 @@ fn draw_automation_card(
         ),
         (
             Hit::AutoBattery,
-            "离电自动续航",
-            "拔掉电源后自动切到续航场景",
+            "离电自动智能",
+            "拔掉电源后自动切到智能日常档",
             app.snap.auto_battery,
             CYAN,
             Icon::Battery,
@@ -503,7 +516,7 @@ fn draw_automation_card(
         (
             Hit::PowerLink,
             "场景联动电源策略",
-            "切换场景时同步睿频 / EPP / 上限",
+            "场景或智能档位联动 CPU/GPU 调校",
             app.snap.power_link,
             BLUE,
             Icon::Power,

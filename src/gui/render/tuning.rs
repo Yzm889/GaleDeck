@@ -476,7 +476,7 @@ fn draw_gpu_card(app: &mut App, c: &mut Canvas, x: f32, y: f32, w: f32, h: f32, 
     } else if gpu.applied {
         "已生效"
     } else if gpu.enabled {
-        "待机 · G 自动"
+        "按需启用"
     } else {
         "已关闭"
     };
@@ -579,7 +579,7 @@ fn draw_gpu_card(app: &mut App, c: &mut Canvas, x: f32, y: f32, w: f32, h: f32, 
         1.0,
     );
     c.text(
-        "G 极速自动应用",
+        "G / 智能自动应用",
         ix + 14.0,
         row_y + 9.0,
         11.8,
@@ -589,7 +589,7 @@ fn draw_gpu_card(app: &mut App, c: &mut Canvas, x: f32, y: f32, w: f32, h: f32, 
         LEFT,
     );
     c.text(
-        "进入 G 写入偏移，离开 G 自动还原",
+        "G 或智能高性能档生效；退出/降温还原",
         ix + 14.0,
         row_y + 29.0,
         9.7,

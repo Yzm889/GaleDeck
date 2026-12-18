@@ -12,7 +12,7 @@ pub fn render(app: &mut App, c: &mut Canvas, area: Area) {
         c,
         &area,
         "散热工坊",
-        "曲线跟随 · 手动定速 · 随时的固件回退",
+        "智能闭环 · 手动定速 · 随时的固件回退",
         compact,
     );
     let mode = app.snap.fan_mode;
@@ -24,6 +24,23 @@ pub fn render(app: &mut App, c: &mut Canvas, area: Area) {
             ("G 直驱 · RPM反馈低于预期".to_string(), RED)
         } else {
             ("G 100%直驱 · 等待 RPM 反馈".to_string(), ORANGE)
+        }
+    } else if mode == FanMode::Adaptive {
+        if let Some(s) = &app.snap.smart {
+            (
+                format!(
+                    "智能闭环 · {:.0}% 负载 · {}",
+                    s.load_pct,
+                    if s.performance {
+                        "高性能档"
+                    } else {
+                        "日常档"
+                    }
+                ),
+                if s.performance { ORANGE } else { LIME },
+            )
+        } else {
+            ("智能闭环 · 正在采样".to_string(), LIME)
         }
     } else {
         (format!("当前 · {}", fan_mode_name(mode)), mode_col)
@@ -95,7 +112,7 @@ fn fit_alert(c: &mut Canvas, text: &str, size: f32, max_w: f32) -> String {
 fn fan_mode_accent(mode: FanMode) -> u32 {
     match mode {
         FanMode::Firmware => BLUE,
-        FanMode::Curve => LIME,
+        FanMode::Adaptive => LIME,
         FanMode::Manual => ORANGE,
         FanMode::Extreme => RED,
     }
@@ -105,9 +122,9 @@ fn draw_mode_bar(app: &mut App, c: &mut Canvas, x: f32, y: f32, w: f32, h: f32) 
     card(c, x, y, w, h, 18.0);
     let modes = [
         (FanMode::Firmware, "固件托管", Icon::Shield, BLUE),
-        (FanMode::Curve, "智能曲线", Icon::Wave, LIME),
+        (FanMode::Adaptive, "智能闭环", Icon::Wave, LIME),
         (FanMode::Manual, "手动定速", Icon::Sliders, ORANGE),
-        (FanMode::Extreme, "G 狂暴", Icon::Bolt, RED),
+        (FanMode::Extreme, "G 模式满转", Icon::Bolt, RED),
     ];
     let pad = 6.0;
     let gap = 8.0;
@@ -155,7 +172,7 @@ fn draw_mode_bar(app: &mut App, c: &mut Canvas, x: f32, y: f32, w: f32, h: f32) 
             label,
             bx + 62.0,
             by + ih / 2.0 - 21.0,
-            14.5,
+            14.0,
             if active {
                 TEXT
             } else if hovered {
@@ -171,7 +188,7 @@ fn draw_mode_bar(app: &mut App, c: &mut Canvas, x: f32, y: f32, w: f32, h: f32) 
             fan_mode_desc(*mode),
             bx + 62.0,
             by + ih / 2.0 + 1.0,
-            10.8,
+            10.2,
             if active { TEXT_2 } else { MUTED },
             false,
             SANS,
@@ -213,7 +230,7 @@ fn curve_duty_at(curve: &[u8], temp: f32) -> f32 {
 fn draw_curve_card(app: &mut App, c: &mut Canvas, x: f32, y: f32, w: f32, h: f32, compact: bool) {
     card(c, x, y, w, h, 20.0);
     c.text(
-        "智能风扇曲线",
+        "智能温控曲线",
         x + 24.0,
         y + (if compact { 13.0 } else { 16.0 }),
         17.0,
@@ -223,7 +240,7 @@ fn draw_curve_card(app: &mut App, c: &mut Canvas, x: f32, y: f32, w: f32, h: f32
         LEFT,
     );
     c.text(
-        "拖拽六个温控节点，按 CPU / GPU 最高温度实时插值并写入双风扇",
+        "六个节点构成温度下限；智能模式再叠加负载前馈，提前增风",
         x + 24.0,
         y + (if compact { 36.0 } else { 42.0 }),
         11.0,
@@ -419,12 +436,21 @@ fn draw_curve_card(app: &mut App, c: &mut Canvas, x: f32, y: f32, w: f32, h: f32
             c.dashed_line(tx, plot_y, tx, plot_y + plot_h, a(CYAN, 120), 1.2);
             let tag = format!("当前 {t:.0}°C");
             let tw = c.measure(&tag, 9.6, true, SANS) + 16.0;
-            let tx_label = if tx + 8.0 + tw <= plot_x + plot_w - 2.0 {
-                tx + 8.0
+            // Node badges are painted above the live marker. Reserve the
+            // top-right badge's actual width and keep the pill to the left of
+            // both the live marker and that badge; only low-temperature points
+            // near the left edge use the right-hand side.
+            let last_duty = curve.last().copied().unwrap_or(100.0);
+            let last_hx = map_x(*CURVE_TEMPS.last().unwrap(), plot_x, plot_w);
+            let last_badge_w = c
+                .measure(&format!("{last_duty:.0}%"), 10.2, true, NUM)
+                .max(30.0)
+                + 16.0;
+            let left_end = (tx - 14.0).min(last_hx - last_badge_w / 2.0 - 6.0);
+            let tx_label = if left_end - tw >= plot_x + 2.0 {
+                left_end - tw
             } else {
-                // Keep the live-temperature pill clear of the 100% handle's
-                // value badge in the top-right corner of the plot.
-                tx - 30.0 - tw
+                tx + 12.0
             };
             c.fill_round(tx_label, plot_y + 4.0, tw, 20.0, 6.0, rgb(13, 29, 38));
             c.stroke_round(
@@ -505,7 +531,7 @@ fn draw_curve_card(app: &mut App, c: &mut Canvas, x: f32, y: f32, w: f32, h: f32
         btn_y,
         btn_w,
         btn_h,
-        "应用并启用曲线",
+        "应用并启用智能",
         ButtonKind::Primary,
         hovered,
         true,
@@ -513,7 +539,7 @@ fn draw_curve_card(app: &mut App, c: &mut Canvas, x: f32, y: f32, w: f32, h: f32
     app.region(btn_x, btn_y, btn_w, btn_h, Hit::ApplyCurve);
 
     let ty = btn_y + (btn_h - 16.0) / 2.0;
-    let dot_col = if app.snap.fan_mode == FanMode::Curve {
+    let dot_col = if app.snap.fan_mode == FanMode::Adaptive {
         LIME
     } else {
         MUTED

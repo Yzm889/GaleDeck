@@ -91,7 +91,7 @@ pub fn compute_fan_targets(
     let temps = fan_control_temps(caps, thermal);
     for fan in &caps.fans {
         let duty = match mode {
-            FanMode::Curve => {
+            FanMode::Adaptive => {
                 if max_t.is_none() && temps.iter().all(|(_, t)| !t.is_finite()) {
                     return None;
                 }

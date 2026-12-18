@@ -22,6 +22,7 @@ pub const ORANGE: u32 = rgb(255, 155, 78);
 pub const RED: u32 = rgb(255, 103, 118);
 pub const BLUE: u32 = rgb(108, 173, 255);
 pub const YELLOW: u32 = rgb(255, 214, 102);
+pub const VIOLET: u32 = rgb(172, 145, 255);
 
 pub const SANS: FontKind = FontKind::Sans;
 pub const NUM: FontKind = FontKind::Num;
@@ -43,7 +44,7 @@ pub enum Icon {
     Bolt,
     Gamepad,
     Leaf,
-    Saver,
+    Smart,
     Gauge,
     Plug,
     Battery,
@@ -78,49 +79,58 @@ pub struct ScenarioMeta {
 
 pub fn scenario_meta(id: ScenarioId) -> ScenarioMeta {
     match id {
-        ScenarioId::GMode => ScenarioMeta {
-            id,
-            accent: ORANGE,
-            soft: rgb(61, 39, 24),
-            deep: rgb(37, 26, 19),
-            english: "G MODE",
-            index: "01",
-            icon: Icon::Bolt,
-        },
-        ScenarioId::Balanced => ScenarioMeta {
-            id,
-            accent: LIME,
-            soft: rgb(36, 50, 26),
-            deep: rgb(23, 34, 21),
-            english: "BALANCED",
-            index: "02",
-            icon: Icon::Gauge,
-        },
         ScenarioId::Quiet => ScenarioMeta {
             id,
             accent: CYAN,
             soft: rgb(19, 47, 56),
             deep: rgb(17, 31, 40),
             english: "QUIET",
-            index: "03",
+            index: "01",
             icon: Icon::Moon,
         },
-        ScenarioId::Saver => ScenarioMeta {
+        ScenarioId::Balanced => ScenarioMeta {
+            id,
+            accent: LIME,
+            soft: rgb(36, 50, 26),
+            deep: rgb(23, 34, 21),
+            english: "NORMAL",
+            index: "02",
+            icon: Icon::Gauge,
+        },
+        ScenarioId::GMode => ScenarioMeta {
+            id,
+            accent: ORANGE,
+            soft: rgb(61, 39, 24),
+            deep: rgb(37, 26, 19),
+            english: "G MODE",
+            index: "03",
+            icon: Icon::Bolt,
+        },
+        ScenarioId::Smart => ScenarioMeta {
             id,
             accent: BLUE,
             soft: rgb(26, 43, 69),
             deep: rgb(19, 31, 51),
-            english: "BATTERY SAVER",
+            english: "SMART",
             index: "04",
-            icon: Icon::Leaf,
+            icon: Icon::Smart,
+        },
+        ScenarioId::Manual => ScenarioMeta {
+            id,
+            accent: VIOLET,
+            soft: rgb(40, 34, 65),
+            deep: rgb(27, 24, 44),
+            english: "MANUAL",
+            index: "05",
+            icon: Icon::Sliders,
         },
         ScenarioId::Custom => ScenarioMeta {
             id,
-            accent: LIME,
-            soft: rgb(34, 48, 27),
-            deep: rgb(22, 33, 22),
-            english: "CUSTOM",
-            index: "05",
+            accent: VIOLET,
+            soft: rgb(40, 34, 65),
+            deep: rgb(27, 24, 44),
+            english: "LEGACY CUSTOM",
+            index: "--",
             icon: Icon::Sliders,
         },
     }
@@ -128,27 +138,27 @@ pub fn scenario_meta(id: ScenarioId) -> ScenarioMeta {
 
 pub fn curve_presets() -> [(&'static str, [u8; 6]); 3] {
     [
-        ("安静", CURVE_QUIET),
-        ("均衡", CURVE_BALANCED),
-        ("强劲", CURVE_PERFORMANCE),
+        ("静音", CURVE_QUIET),
+        ("正常", CURVE_BALANCED),
+        ("强冷", CURVE_PERFORMANCE),
     ]
 }
 
 pub fn fan_mode_name(mode: FanMode) -> &'static str {
     match mode {
         FanMode::Firmware => "固件托管",
-        FanMode::Curve => "智能曲线",
+        FanMode::Adaptive => "智能闭环",
         FanMode::Manual => "手动定速",
-        FanMode::Extreme => "G 狂暴满转",
+        FanMode::Extreme => "G 模式满转",
     }
 }
 
 pub fn fan_mode_desc(mode: FanMode) -> &'static str {
     match mode {
         FanMode::Firmware => "交还 AWCC 官方固件策略",
-        FanMode::Curve => "按温度自动跟随六点曲线",
+        FanMode::Adaptive => "负载预判 · 温控闭环",
         FanMode::Manual => "双风扇按设定占空比定速",
-        FanMode::Extreme => "直驱双风扇 100% 周期保活",
+        FanMode::Extreme => "双风扇 100% 满转保活",
     }
 }
 
@@ -219,7 +229,7 @@ pub fn temp_accent(t: f32) -> u32 {
 
 pub fn profile_style(id: u32) -> (&'static str, &'static str, u32) {
     match id {
-        0xAB => ("G 极速", "G MODE", ORANGE),
+        0xAB => ("G 模式", "G MODE", ORANGE),
         0xA0 => ("均衡", "BALANCED", LIME),
         0xA1 => ("均衡性能", "BALANCED PERF", LIME),
         0xA3 => ("静音", "QUIET", CYAN),
@@ -622,7 +632,7 @@ pub fn icon(c: &mut Canvas, cx: f32, cy: f32, s: f32, color: u32, kind: Icon) {
                 lw,
             );
         }
-        Icon::Saver => {
+        Icon::Smart => {
             c.stroke_round(
                 cx - s * 0.9,
                 cy - s * 0.45,
