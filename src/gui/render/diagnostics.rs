@@ -118,7 +118,7 @@ fn draw_device_card(app: &mut App, c: &mut Canvas, x: f32, y: f32, w: f32, h: f3
         cxp += tw + 6.0;
     }
     cy += 40.0;
-    c.fill_rect(x + 22.0, cy, w - 44.0, 1.0, rgb(25, 38, 54));
+    c.fill_rect(x + 22.0, cy, w - 44.0, 1.0, rgb(31, 37, 44));
     cy += 12.0;
     // Fans
     c.text(
@@ -184,7 +184,7 @@ fn draw_device_card(app: &mut App, c: &mut Canvas, x: f32, y: f32, w: f32, h: f3
         }
     }
     cy += 8.0;
-    c.fill_rect(x + 22.0, cy, w - 44.0, 1.0, rgb(25, 38, 54));
+    c.fill_rect(x + 22.0, cy, w - 44.0, 1.0, rgb(31, 37, 44));
     cy += 12.0;
     // Sensors
     c.text(
@@ -262,7 +262,7 @@ fn draw_device_card(app: &mut App, c: &mut Canvas, x: f32, y: f32, w: f32, h: f3
     }
     // Runtime footer
     let fy = y + h - footer_h;
-    c.fill_rect(x + 22.0, fy, w - 44.0, 1.0, rgb(24, 37, 52));
+    c.fill_rect(x + 22.0, fy, w - 44.0, 1.0, rgb(25, 31, 37));
     let cyan_dot = if s.telemetry_ok { LIME } else { ORANGE };
     dot(c, x + 28.0, fy + 22.0, 3.0, cyan_dot);
     let rt = format!(
@@ -340,7 +340,7 @@ fn draw_log_card(app: &mut App, c: &mut Canvas, x: f32, y: f32, w: f32, h: f32, 
         0,
         9.8,
     );
-    c.fill_rect(x + 22.0, y + 53.0, w - 44.0, 1.0, rgb(24, 37, 52));
+    c.fill_rect(x + 22.0, y + 53.0, w - 44.0, 1.0, rgb(25, 31, 37));
 
     // Priority notice strip at the bottom when something needs attention.
     let alert: Option<(String, u32, u32, Icon)> = if let Some(f) = &app.fatal {
@@ -392,7 +392,7 @@ fn draw_log_card(app: &mut App, c: &mut Canvas, x: f32, y: f32, w: f32, h: f32, 
         for idx in start..end {
             let entry = &app.logs[idx];
             if idx % 2 == 1 {
-                c.fill_round(x + 14.0, ry - 2.0, w - 28.0, row_h, 6.0, rgb(13, 21, 32));
+                c.fill_round(x + 14.0, ry - 2.0, w - 28.0, row_h, 6.0, rgb(16, 20, 24));
             }
             let (col, label) = match entry.level {
                 LogLevel::Info => (BLUE, "INFO"),
@@ -411,7 +411,7 @@ fn draw_log_card(app: &mut App, c: &mut Canvas, x: f32, y: f32, w: f32, h: f32, 
                 ry + 2.0,
                 10.8,
                 if matches!(entry.level, LogLevel::Error) {
-                    rgb(255, 176, 184)
+                    rgb(230, 164, 170)
                 } else {
                     TEXT_2
                 },
@@ -449,9 +449,9 @@ fn draw_log_card(app: &mut App, c: &mut Canvas, x: f32, y: f32, w: f32, h: f32, 
             ay + 8.0,
             10.4,
             if col == RED {
-                rgb(255, 190, 196)
+                rgb(232, 174, 178)
             } else if col == ORANGE {
-                rgb(255, 205, 164)
+                rgb(223, 192, 148)
             } else {
                 TEXT_2
             },

@@ -79,8 +79,8 @@ fn draw_hero(app: &mut App, c: &mut Canvas, x: f32, y: f32, w: f32, h: f32, comp
     let neutral = ScenarioMeta {
         id: ScenarioId::Balanced,
         accent: BLUE,
-        soft: rgb(24, 42, 61),
-        deep: rgb(15, 26, 40),
+        soft: rgb(36, 45, 55),
+        deep: rgb(20, 25, 30),
         english: "FIRMWARE AUTO",
         index: "--",
         icon: Icon::Shield,
@@ -94,7 +94,7 @@ fn draw_hero(app: &mut App, c: &mut Canvas, x: f32, y: f32, w: f32, h: f32, comp
         h,
         20.0,
         mix(meta.soft, meta.accent, 0.06),
-        rgb(12, 19, 29),
+        rgb(16, 20, 24),
     );
     c.stroke_round(
         x + 0.5,
@@ -145,7 +145,7 @@ fn draw_hero(app: &mut App, c: &mut Canvas, x: f32, y: f32, w: f32, h: f32, comp
     };
     let frac = t.map(|v| (v / 100.0).clamp(0.0, 1.0)).unwrap_or(0.0);
     let ring_col = t.map(temp_accent).unwrap_or(meta.accent);
-    c.arc(gx, gy, radius, -90.0, 360.0, rgb(34, 47, 64), 9.0, false);
+    c.arc(gx, gy, radius, -90.0, 360.0, rgb(38, 45, 53), 9.0, false);
     if frac > 0.002 {
         c.arc(
             gx,
@@ -336,7 +336,7 @@ fn draw_scenario_cards(app: &mut App, c: &mut Canvas, x: f32, y: f32, w: f32, h:
                 1.2,
             );
         } else if hovered {
-            c.fill_round(bx, by, cw, ch, 18.0, rgb(23, 34, 49));
+            c.fill_round(bx, by, cw, ch, 18.0, rgb(25, 31, 37));
             c.stroke_round(
                 bx + 0.5,
                 by + 0.5,
@@ -352,19 +352,9 @@ fn draw_scenario_cards(app: &mut App, c: &mut Canvas, x: f32, y: f32, w: f32, h:
         let icon_col = if is_active || hovered {
             meta.accent
         } else {
-            rgb(146, 162, 183)
+            rgb(143, 157, 169)
         };
         badge(c, bx + 40.0, by + 39.0, 42.0, icon_col, meta.icon);
-        c.text(
-            &meta.index,
-            bx + cw - 20.0,
-            by + 13.0,
-            27.0,
-            a(meta.accent, if is_active { 72 } else { 38 }),
-            true,
-            NUM,
-            RIGHT,
-        );
         c.text(
             id.name(),
             bx + 70.0,
@@ -401,19 +391,14 @@ fn draw_scenario_cards(app: &mut App, c: &mut Canvas, x: f32, y: f32, w: f32, h:
             c.text(
                 "当前使用",
                 bx + cw - 22.0,
-                bottom,
+                by + 25.0,
                 11.0,
                 meta.accent,
                 true,
                 SANS,
                 RIGHT,
             );
-            c.fill_circle(
-                bx + cw - 22.0 - label_w - 11.0,
-                bottom + 8.0,
-                3.2,
-                meta.accent,
-            );
+            c.fill_circle(bx + cw - 22.0 - label_w - 11.0, by + 33.0, 3.2, meta.accent);
         } else {
             c.text(
                 if hovered {
@@ -505,10 +490,10 @@ fn draw_trend_card(app: &mut App, c: &mut Canvas, x: f32, y: f32, w: f32, h: f32
         let active = app.chart_tab == i as u8;
         let hovered = app.hover == Some(hit);
         if active {
-            c.fill_round(tx + 3.0, ty + 3.0, *tw, 26.0, 8.0, rgb(31, 46, 63));
+            c.fill_round(tx + 3.0, ty + 3.0, *tw, 26.0, 8.0, rgb(38, 45, 53));
             c.fill_round(tx + 3.0, ty + 3.0, *tw, 26.0, 8.0, a(LIME, 16));
         } else if hovered {
-            c.fill_round(tx + 3.0, ty + 3.0, *tw, 26.0, 8.0, rgb(22, 34, 50));
+            c.fill_round(tx + 3.0, ty + 3.0, *tw, 26.0, 8.0, rgb(25, 31, 37));
         }
         c.text(
             label,
@@ -541,7 +526,7 @@ fn draw_trend_card(app: &mut App, c: &mut Canvas, x: f32, y: f32, w: f32, h: f32
         bg_w - 1.0,
         bg_h - 1.0,
         12.0,
-        rgb(22, 34, 49),
+        rgb(25, 31, 37),
         1.0,
     );
     let plot = Area {
@@ -577,22 +562,33 @@ fn draw_live_card(app: &mut App, c: &mut Canvas, x: f32, y: f32, w: f32, h: f32,
     let s = &app.snap;
     let cpu_t = cpu_temp_of(s);
     let gpu_t = gpu_temp_of(s);
-    let cpu_accent = cpu_t.map(temp_accent).unwrap_or(LIME);
-    let gpu_accent = gpu_t
-        .map(|t| if t >= 86.0 { RED } else { CYAN })
-        .unwrap_or(CYAN);
+    let thermal_accent = |t: Option<f32>| match t {
+        Some(v) if v >= 86.0 => RED,
+        Some(v) if v >= 80.0 => ORANGE,
+        _ => TEXT,
+    };
+    let cpu_accent = thermal_accent(cpu_t);
+    let gpu_accent = thermal_accent(gpu_t);
     let gpu_power = s.system.gpu.as_ref().and_then(|g| g.power_w);
     let rows: [(&str, String, u32); 4] = [
         ("CPU 温度", format!("{}°C", fmt_temp(cpu_t)), cpu_accent),
         ("GPU 温度", format!("{}°C", fmt_temp(gpu_t)), gpu_accent),
-        ("CPU 负载", format!("{:.0}%", s.system.cpu_usage_pct), LIME),
+        (
+            "CPU 负载",
+            format!("{:.0}%", s.system.cpu_usage_pct),
+            if s.system.cpu_usage_pct >= 95.0 {
+                ORANGE
+            } else {
+                TEXT
+            },
+        ),
         (
             "独显功耗",
             match gpu_power {
                 Some(v) => format!("{v:.1} W"),
                 None => "--".into(),
             },
-            ORANGE,
+            TEXT,
         ),
     ];
     let start = y + if compact { 46.0 } else { 58.0 };
@@ -600,7 +596,7 @@ fn draw_live_card(app: &mut App, c: &mut Canvas, x: f32, y: f32, w: f32, h: f32,
     for (i, (label, value, accent)) in rows.iter().enumerate() {
         let ry = start + i as f32 * row_h;
         if i > 0 {
-            c.fill_rect(x + 22.0, ry - 1.0, w - 44.0, 1.0, rgb(24, 36, 51));
+            c.fill_rect(x + 22.0, ry - 1.0, w - 44.0, 1.0, rgb(25, 31, 37));
         }
         let fsize = if compact { 11.2 } else { 12.2 };
         let vsize = if compact { 15.5 } else { 18.0 };
@@ -687,14 +683,14 @@ fn draw_auto_card(app: &mut App, c: &mut Canvas, x: f32, y: f32, w: f32, h: f32,
             "游戏自动 G 模式",
             "接电时识别游戏进程",
             s.auto_game,
-            ORANGE,
+            LIME,
         ),
         (
             Hit::AutoBattery,
             "离电自动智能",
             "用电池时切到智能日常档",
             s.auto_battery,
-            CYAN,
+            LIME,
         ),
     ];
     let ix = x + 20.0;
@@ -710,7 +706,7 @@ fn draw_auto_card(app: &mut App, c: &mut Canvas, x: f32, y: f32, w: f32, h: f32,
             iw,
             ih,
             12.0,
-            if hovered { rgb(17, 27, 41) } else { INSET },
+            if hovered { rgb(20, 25, 30) } else { INSET },
         );
         c.stroke_round(
             bx + 0.5,
@@ -721,7 +717,7 @@ fn draw_auto_card(app: &mut App, c: &mut Canvas, x: f32, y: f32, w: f32, h: f32,
             if hovered {
                 a(*accent, 120)
             } else {
-                rgb(25, 38, 53)
+                rgb(31, 37, 44)
             },
             1.0,
         );
@@ -775,9 +771,9 @@ fn draw_device_card(app: &mut App, c: &mut Canvas, x: f32, y: f32, w: f32, h: f3
         LEFT,
     );
     let (ac_txt, ac_col) = if app.snap.system.on_ac {
-        ("AC", ORANGE)
+        ("AC", LIME)
     } else {
-        ("DC", CYAN)
+        ("DC", LIME)
     };
     let tw = c.measure(ac_txt, 10.0, true, NUM) + 20.0;
     chip(
@@ -794,11 +790,7 @@ fn draw_device_card(app: &mut App, c: &mut Canvas, x: f32, y: f32, w: f32, h: f3
     let s = &app.snap;
     let mock = s.caps.is_simulated();
     let rows: [(&str, String, u32); 3] = [
-        (
-            "供电",
-            energy_bit(s),
-            if s.system.on_ac { ORANGE } else { CYAN },
-        ),
+        ("供电", energy_bit(s), TEXT),
         (
             "控制链路",
             format!("{} ms · 采样 #{}", s.latency_ms, s.seq),
@@ -936,15 +928,15 @@ pub(crate) fn draw_telemetry_plot(
     };
     for value in &ticks {
         let yv = map_y(*value);
-        c.line(px, yv, px + pw, yv, rgb(28, 41, 58), 1.0);
+        c.line(px, yv, px + pw, yv, rgb(31, 37, 44), 1.0);
         let label = format!("{value:.0}");
         c.text(&label, px - 8.0, yv - 7.0, 9.5, DIM, false, NUM, RIGHT);
     }
     for k in 0..=4 {
         let xv = px + pw * k as f32 / 4.0;
-        c.line(xv, py, xv, py + ph, a(rgb(148, 163, 184), 16), 1.0);
+        c.line(xv, py, xv, py + ph, a(rgb(143, 157, 169), 16), 1.0);
     }
-    c.line(px, py + ph, px + pw, py + ph, rgb(38, 53, 72), 1.0);
+    c.line(px, py + ph, px + pw, py + ph, rgb(48, 56, 65), 1.0);
 
     let accents = [LIME, CYAN];
     c.clip_rect(px - 2.0, py - 8.0, pw + 4.0, ph + 16.0);

@@ -20,7 +20,7 @@ pub fn render(app: &mut App, c: &mut Canvas, area: Area) {
     let (status, color) = if !s.auto_enabled {
         ("智能托管 · 手动".to_string(), MUTED)
     } else if s.auto_pending.is_some() {
-        ("托管 · 等待确认".to_string(), ORANGE)
+        ("托管 · 等待确认".to_string(), TEXT_2)
     } else {
         ("智能托管 · 已开启".to_string(), LIME)
     };
@@ -77,7 +77,7 @@ fn draw_automation(
         SANS,
         LEFT,
     );
-    c.fill_rect(x + 24.0, y + 64.0, w - 48.0, 1.0, rgb(27, 39, 54));
+    c.fill_rect(x + 24.0, y + 64.0, w - 48.0, 1.0, rgb(31, 37, 44));
 
     let row_h = if compact { 43.0 } else { 46.0 };
     let start = y + 73.0;
@@ -95,7 +95,7 @@ fn draw_automation(
             "游戏前台 → G 模式",
             "仅在接通电源且命中名单时自动启用",
             s.auto_game,
-            ORANGE,
+            LIME,
             Icon::Gamepad,
             Hit::AutoGame,
             s.auto_enabled,
@@ -104,7 +104,7 @@ fn draw_automation(
             "拔电 → 智能模式",
             "切到电池后进入智能日常档；接回电源恢复正常",
             s.auto_battery,
-            CYAN,
+            LIME,
             Icon::Battery,
             Hit::AutoBattery,
             s.auto_enabled,
@@ -123,7 +123,7 @@ fn draw_automation(
         let ry = start + i as f32 * row_h;
         let cy = ry + row_h / 2.0;
         if i > 0 {
-            c.fill_rect(x + 24.0, ry - 0.5, w - 48.0, 1.0, rgb(24, 35, 49));
+            c.fill_rect(x + 24.0, ry - 0.5, w - 48.0, 1.0, rgb(25, 31, 37));
         }
         let col = if live && (on || i == 0) {
             accent
@@ -161,7 +161,7 @@ fn draw_automation(
             x + 102.0,
             delay_y + 8.0,
             9.8,
-            ORANGE,
+            TEXT_2,
             false,
             SANS,
             LEFT,
@@ -193,7 +193,7 @@ fn draw_automation(
         let bg = if active {
             a(LIME, 30)
         } else if hovered {
-            rgb(31, 45, 63)
+            rgb(38, 45, 53)
         } else {
             PANEL_2
         };
@@ -202,7 +202,7 @@ fn draw_automation(
         } else if hovered {
             BORDER_2
         } else {
-            rgb(32, 46, 64)
+            rgb(38, 45, 53)
         };
         let cw = widths[i];
         chip(c, label, dx, delay_y, fg, bg, bd, 10.2);
@@ -210,7 +210,7 @@ fn draw_automation(
         dx += cw + 6.0;
     }
     let sep_y = delay_y + 34.0;
-    c.fill_rect(x + 24.0, sep_y, w - 48.0, 1.0, rgb(27, 39, 54));
+    c.fill_rect(x + 24.0, sep_y, w - 48.0, 1.0, rgb(31, 37, 44));
 
     let head_y = sep_y + 13.0;
     c.text("游戏名单", x + 24.0, head_y, 13.3, TEXT, true, SANS, LEFT);
@@ -353,9 +353,9 @@ fn draw_automation(
             28.0,
             8.0,
             if removing {
-                rgb(47, 24, 34)
+                rgb(58, 36, 40)
             } else {
-                rgb(12, 20, 31)
+                rgb(16, 20, 24)
             },
         );
         c.stroke_round(
@@ -367,7 +367,7 @@ fn draw_automation(
             if removing {
                 a(RED, 100)
             } else {
-                rgb(27, 41, 58)
+                rgb(31, 37, 44)
             },
             1.0,
         );
@@ -376,7 +376,7 @@ fn draw_automation(
             ix + 13.0,
             iy + 14.0,
             2.3,
-            if removing { RED } else { ORANGE },
+            if removing { RED } else { LIME },
         );
         let shown = fit_text(c, name, 10.2, col_w - 48.0);
         c.text(
@@ -474,11 +474,11 @@ fn draw_presets_card(app: &mut App, c: &mut Canvas, x: f32, y: f32, w: f32, h: f
         SANS,
         LEFT,
     );
-    c.fill_rect(x + 24.0, y + 65.0, w - 48.0, 1.0, rgb(27, 39, 54));
+    c.fill_rect(x + 24.0, y + 65.0, w - 48.0, 1.0, rgb(31, 37, 44));
     let lines = [
         ("风扇模式、六点温控曲线与手动占空比", LIME, Icon::Check),
-        ("AC / DC 睿频、EPP 与最大频率限制", CYAN, Icon::Check),
-        ("游戏名单、托管策略、防抖与关窗行为", ORANGE, Icon::Check),
+        ("AC / DC 睿频、EPP 与最大频率限制", LIME, Icon::Check),
+        ("游戏名单、托管策略、防抖与关窗行为", LIME, Icon::Check),
         ("不包含回滚快照、遥测日志或机器身份", DIM, Icon::Shield),
     ];
     let mut ly = y + 78.0;
@@ -578,8 +578,8 @@ fn draw_residency_card(
         label,
         lx,
         y + 16.0,
-        if hov { CYAN } else { TEXT_2 },
-        if hov { a(CYAN, 32) } else { PANEL_2 },
+        if hov { LIME } else { TEXT_2 },
+        if hov { a(LIME, 32) } else { PANEL_2 },
         BORDER_2,
         9.8,
     );
@@ -623,8 +623,8 @@ fn draw_residency_card(
     app.region(tx - 8.0, ry1 - 17.0, 62.0, 34.0, Hit::ToggleTray);
 
     let ry2 = row_start + 69.0;
-    c.fill_rect(x + 24.0, ry2 - 23.0, inner, 1.0, rgb(24, 35, 49));
-    badge(c, x + 39.0, ry2, 29.0, CYAN, Icon::Pulse);
+    c.fill_rect(x + 24.0, ry2 - 23.0, inner, 1.0, rgb(25, 31, 37));
+    badge(c, x + 39.0, ry2, 29.0, LIME, Icon::Pulse);
     c.text(
         "记录 CSV 遥测日志",
         x + 62.0,
@@ -645,7 +645,7 @@ fn draw_residency_card(
         SANS,
         LEFT,
     );
-    toggle(c, tx, ry2 - 12.0, s.telemetry_log, CYAN);
+    toggle(c, tx, ry2 - 12.0, s.telemetry_log, LIME);
     app.region(tx - 8.0, ry2 - 17.0, 62.0, 34.0, Hit::Telemetry);
 
     let by = y + h - 50.0;

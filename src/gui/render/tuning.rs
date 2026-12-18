@@ -21,7 +21,7 @@ pub fn render(app: &mut App, c: &mut Canvas, area: Area) {
         compact,
     );
     let on_ac = app.snap.system.on_ac;
-    let col = if on_ac { ORANGE } else { CYAN };
+    let col = LIME;
     let src = if on_ac {
         "接通电源 AC"
     } else {
@@ -161,7 +161,7 @@ fn draw_tuner_card(app: &mut App, c: &mut Canvas, x: f32, y: f32, w: f32, h: f32
 
 fn draw_channel(app: &mut App, c: &mut Canvas, x: f32, y: f32, w: f32, h: f32, ch: Channel) {
     let on_ac = ch == Channel::Ac;
-    let accent = if on_ac { ORANGE } else { CYAN };
+    let accent = LIME;
     c.fill_round(x, y, w, h, 15.0, INSET);
     c.stroke_round(
         x + 0.5,
@@ -169,7 +169,7 @@ fn draw_channel(app: &mut App, c: &mut Canvas, x: f32, y: f32, w: f32, h: f32, c
         w - 1.0,
         h - 1.0,
         15.0,
-        rgb(25, 38, 54),
+        rgb(31, 37, 44),
         1.0,
     );
 
@@ -280,9 +280,9 @@ fn draw_channel(app: &mut App, c: &mut Canvas, x: f32, y: f32, w: f32, h: f32, c
                 bh,
                 9.0,
                 if hovered {
-                    rgb(27, 42, 60)
+                    rgb(31, 37, 44)
                 } else {
-                    rgb(18, 29, 43)
+                    rgb(20, 25, 30)
                 },
             );
             c.stroke_round(
@@ -294,7 +294,7 @@ fn draw_channel(app: &mut App, c: &mut Canvas, x: f32, y: f32, w: f32, h: f32, c
                 if hovered {
                     a(accent, 90)
                 } else {
-                    rgb(30, 45, 63)
+                    rgb(38, 45, 53)
                 },
                 1.0,
             );
@@ -438,7 +438,7 @@ fn draw_channel(app: &mut App, c: &mut Canvas, x: f32, y: f32, w: f32, h: f32, c
     // Bottom diagnostic summary, anchored to the panel footer.
     let note_y = y + h - 46.0;
     if note_y > max_y + 70.0 {
-        c.fill_rect(ix, note_y - 12.0, iw, 1.0, rgb(24, 38, 54));
+        c.fill_rect(ix, note_y - 12.0, iw, 1.0, rgb(25, 31, 37));
         let note = if on_ac {
             "接通电源：优先释放睿频与频率上限，适合游戏、渲染与压测。"
         } else {
@@ -457,7 +457,7 @@ fn draw_gpu_card(app: &mut App, c: &mut Canvas, x: f32, y: f32, w: f32, h: f32, 
     } else if gpu.applied {
         LIME
     } else if gpu.enabled {
-        ORANGE
+        TEXT_2
     } else {
         MUTED
     };
@@ -508,7 +508,7 @@ fn draw_gpu_card(app: &mut App, c: &mut Canvas, x: f32, y: f32, w: f32, h: f32, 
     let tile_gap = 10.0;
     let tile_w = (iw - tile_gap) / 2.0;
     for (i, (label, value, color)) in [
-        ("核心偏移", app.gpu_draft_core, ORANGE),
+        ("核心偏移", app.gpu_draft_core, LIME),
         ("显存偏移", app.gpu_draft_mem, CYAN),
     ]
     .iter()
@@ -669,7 +669,7 @@ fn draw_gpu_card(app: &mut App, c: &mut Canvas, x: f32, y: f32, w: f32, h: f32, 
         app.gpu_draft_core,
         GPU_CORE_MIN_MHZ,
         GPU_CORE_MAX_MHZ,
-        ORANGE,
+        LIME,
         SliderId::GpuCore,
         slider_y,
     );
@@ -715,14 +715,14 @@ fn draw_gpu_card(app: &mut App, c: &mut Canvas, x: f32, y: f32, w: f32, h: f32, 
 
     let ev_y = y + 442.0;
     let ev_h = (h - 464.0).max(92.0);
-    c.fill_round(ix, ev_y, iw, ev_h, 12.0, a(ORANGE, 15));
+    c.fill_round(ix, ev_y, iw, ev_h, 12.0, PANEL_2);
     c.stroke_round(
         ix + 0.5,
         ev_y + 0.5,
         iw - 1.0,
         ev_h - 1.0,
         12.0,
-        a(ORANGE, 70),
+        BORDER_2,
         1.0,
     );
     if supported {
@@ -731,7 +731,7 @@ fn draw_gpu_card(app: &mut App, c: &mut Canvas, x: f32, y: f32, w: f32, h: f32, 
             ix + 14.0,
             ev_y + 10.0,
             10.2,
-            ORANGE,
+            TEXT_2,
             true,
             SANS,
             LEFT,
@@ -741,7 +741,7 @@ fn draw_gpu_card(app: &mut App, c: &mut Canvas, x: f32, y: f32, w: f32, h: f32, 
             ix + 14.0,
             ev_y + 27.0,
             26.0,
-            ORANGE,
+            LIME,
             true,
             NUM,
             LEFT,

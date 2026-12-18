@@ -254,7 +254,12 @@ impl Canvas {
             if GdipCreatePath(FillMode(1), &mut p).0 != 0 {
                 return std::ptr::null_mut();
             }
-            let r = r.min(w / 2.0).min(h / 2.0).max(0.0);
+            // Instrument-panel geometry: compact 8 px corners for large
+            // surfaces, while switches and pills keep their own small radius.
+            let r = if r > 14.0 { 8.0 } else { r }
+                .min(w / 2.0)
+                .min(h / 2.0)
+                .max(0.0);
             if r <= 0.01 {
                 let _ = GdipAddPathLine(p, x, y, x + w, y);
                 let _ = GdipAddPathLine(p, x + w, y, x + w, y + h);
@@ -319,36 +324,13 @@ impl Canvas {
         }
     }
 
-    pub fn fill_round_h(&self, x: f32, y: f32, w: f32, h: f32, r: f32, left: u32, right: u32) {
-        unsafe {
-            let p = Self::rounded_path(x, y, w, h, r);
-            if p.is_null() {
-                return;
-            }
-            let (p1, p2) = (PointF { X: x, Y: y }, PointF { X: x + w, Y: y });
-            let mut b: *mut GpLineGradient = std::ptr::null_mut();
-            if GdipCreateLineBrush(&p1, &p2, left, right, WrapMode(0), &mut b).0 == 0 {
-                let _ = GdipFillPath(self.g, b as *mut GpBrush, p);
-                let _ = GdipDeleteBrush(b as *mut GpBrush);
-            }
-            let _ = GdipDeletePath(p);
-        }
+    pub fn fill_round_h(&self, x: f32, y: f32, w: f32, h: f32, r: f32, left: u32, _right: u32) {
+        // Flat fills are deliberate: no neon glow or decorative gradients.
+        self.fill_round(x, y, w, h, r, left);
     }
 
-    pub fn fill_round_diag(&self, x: f32, y: f32, w: f32, h: f32, r: f32, from: u32, to: u32) {
-        unsafe {
-            let p = Self::rounded_path(x, y, w, h, r);
-            if p.is_null() {
-                return;
-            }
-            let (p1, p2) = (PointF { X: x, Y: y }, PointF { X: x + w, Y: y + h });
-            let mut b: *mut GpLineGradient = std::ptr::null_mut();
-            if GdipCreateLineBrush(&p1, &p2, from, to, WrapMode(0), &mut b).0 == 0 {
-                let _ = GdipFillPath(self.g, b as *mut GpBrush, p);
-                let _ = GdipDeleteBrush(b as *mut GpBrush);
-            }
-            let _ = GdipDeletePath(p);
-        }
+    pub fn fill_round_diag(&self, x: f32, y: f32, w: f32, h: f32, r: f32, from: u32, _to: u32) {
+        self.fill_round(x, y, w, h, r, from);
     }
 
     pub fn fill_circle(&self, cx: f32, cy: f32, r: f32, color: u32) {

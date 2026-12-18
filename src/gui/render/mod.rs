@@ -9,7 +9,7 @@ mod scenarios;
 mod tuning;
 
 use super::app::{unix_ms, App, Hit, Page, SIDEBAR_W, TITLE_H};
-use super::gdi::{rgb, rgba, Canvas};
+use super::gdi::{rgb, Canvas};
 use super::theme::{self, *};
 use crate::domain::*;
 
@@ -32,8 +32,6 @@ impl App {
         c.clear(BG);
         self.regions.clear();
         self.curve_plot = None;
-        // Ambient light: a very restrained lime glow behind the content edge.
-        c.fill_round_h(SIDEBAR_W, 0.0, 360.0, 1.0, 0.0, a(LIME, 70), a(LIME, 0));
         self.draw_sidebar(c);
         let top = TITLE_H + 24.0;
         let area = Area {
@@ -71,13 +69,13 @@ impl App {
             let hovered = self.hover == Some(*hit);
             let close = *hit == Hit::WinClose;
             let (bg, border, fg) = if close && hovered {
-                (rgb(218, 62, 80), rgb(255, 130, 145), rgb(255, 255, 255))
+                (rgb(170, 76, 82), rgb(210, 128, 132), rgb(246, 248, 250))
             } else if close {
-                (rgb(23, 29, 41), rgb(55, 64, 83), TEXT_2)
+                (rgb(25, 31, 37), rgb(62, 73, 84), TEXT_2)
             } else if hovered {
-                (rgb(34, 50, 70), rgb(72, 94, 121), TEXT)
+                (rgb(38, 45, 53), rgb(77, 92, 106), TEXT)
             } else {
-                (rgb(18, 27, 40), rgb(44, 59, 80), TEXT_2)
+                (rgb(20, 25, 30), rgb(48, 56, 65), TEXT_2)
             };
             c.fill_round(x, top, bw, bh, 9.0, bg);
             c.stroke_round(x + 0.5, top + 0.5, bw - 1.0, bh - 1.0, 9.0, border, 1.0);
@@ -114,9 +112,9 @@ impl App {
     fn draw_sidebar(&mut self, c: &mut Canvas) {
         let h = self.canvas_h as f32;
         c.fill_rect(0.0, 0.0, SIDEBAR_W, h, SIDEBAR);
-        c.fill_rect(SIDEBAR_W - 1.0, 0.0, 1.0, h, rgb(21, 31, 44));
+        c.fill_rect(SIDEBAR_W - 1.0, 0.0, 1.0, h, rgb(25, 31, 37));
 
-        // Brand mark: layered G + fan blades inside a lime tile.
+        // Brand mark: a solid machined tile, not a glowing gradient.
         let bx = 26.0;
         let by = 30.0;
         c.fill_round_diag(
@@ -125,8 +123,8 @@ impl App {
             38.0,
             38.0,
             11.0,
-            rgb(210, 255, 104),
-            rgb(138, 226, 58),
+            rgb(121, 167, 195),
+            rgb(74, 121, 151),
         );
         icon(c, bx + 19.0, by + 19.0, 10.5, LIME_INK, Icon::Fan);
         c.text(
@@ -149,7 +147,7 @@ impl App {
             SANS,
             LEFT,
         );
-        c.fill_rect(24.0, 88.0, SIDEBAR_W - 48.0, 1.0, rgb(22, 32, 46));
+        c.fill_rect(24.0, 88.0, SIDEBAR_W - 48.0, 1.0, rgb(25, 31, 37));
 
         c.text("工作台", 30.0, 108.0, 10.5, DIM, true, SANS, LEFT);
         let items = [
@@ -214,14 +212,14 @@ impl App {
         let card_y = (h - 178.0).max(500.0);
         let cx = 18.0;
         let cw = SIDEBAR_W - 36.0;
-        c.fill_round(cx, card_y, cw, 96.0, 16.0, rgb(15, 23, 34));
+        c.fill_round(cx, card_y, cw, 96.0, 16.0, rgb(20, 25, 30));
         c.stroke_round(
             cx + 0.5,
             card_y + 0.5,
             cw - 1.0,
             95.0,
             16.0,
-            rgb(28, 41, 57),
+            rgb(31, 37, 44),
             1.0,
         );
         badge(c, cx + 30.0, card_y + 33.0, 34.0, LIME, Icon::Gamepad);
@@ -246,7 +244,7 @@ impl App {
             SANS,
             LEFT,
         );
-        c.fill_rect(cx + 14.0, card_y + 59.0, cw - 28.0, 1.0, rgb(26, 38, 54));
+        c.fill_rect(cx + 14.0, card_y + 59.0, cw - 28.0, 1.0, rgb(31, 37, 44));
         let (b_col, b_txt) = if self.snap.caps.is_simulated() {
             (CYAN, "模拟遥测")
         } else {
@@ -325,34 +323,18 @@ impl App {
         label: &str,
         en: &str,
         ic: Icon,
-        num: usize,
+        _num: usize,
     ) {
         let w = SIDEBAR_W - 28.0;
         let h = 44.0;
         let active = self.page == page;
         let hovered = self.hover == Some(Hit::Nav(page));
         if active {
-            c.fill_round_h(
-                x,
-                y,
-                w,
-                h,
-                12.0,
-                rgba(190, 255, 72, 28),
-                rgba(190, 255, 72, 7),
-            );
-            c.stroke_round(
-                x + 0.5,
-                y + 0.5,
-                w - 1.0,
-                h - 1.0,
-                12.0,
-                rgba(190, 255, 72, 62),
-                1.0,
-            );
+            c.fill_round(x, y, w, h, 6.0, a(LIME, 30));
+            c.stroke_round(x + 0.5, y + 0.5, w - 1.0, h - 1.0, 6.0, a(LIME, 95), 1.0);
             c.fill_round(x, y + 11.0, 3.0, h - 22.0, 1.5, LIME);
         } else if hovered {
-            c.fill_round(x, y, w, h, 12.0, rgb(18, 28, 41));
+            c.fill_round(x, y, w, h, 6.0, PANEL);
         }
         let fg = if active {
             LIME
@@ -388,17 +370,6 @@ impl App {
             NUM,
             LEFT,
         );
-        let num_s = format!("0{num}");
-        c.text(
-            &num_s,
-            x + w - 16.0,
-            y + 14.0,
-            10.0,
-            if active { LIME } else { DIM },
-            false,
-            NUM,
-            RIGHT,
-        );
         self.region(x, y, w, h, Hit::Nav(page));
     }
 
@@ -421,7 +392,7 @@ impl App {
         let w = tw + 58.0;
         let x = SIDEBAR_W + (self.canvas_w as f32 - SIDEBAR_W - w) / 2.0;
         let y = self.canvas_h as f32 - 66.0;
-        c.fill_round(x, y, w, 42.0, 13.0, rgb(19, 29, 43));
+        c.fill_round(x, y, w, 42.0, 13.0, rgb(20, 25, 30));
         c.stroke_round(x + 0.5, y + 0.5, w - 1.0, 41.0, 13.0, a(accent, 130), 1.0);
         c.fill_circle(x + 22.0, y + 21.0, 4.0, accent);
         c.text(&msg, x + 36.0, y + 11.0, 12.5, TEXT, false, SANS, LEFT);

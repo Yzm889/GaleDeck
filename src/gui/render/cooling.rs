@@ -37,7 +37,7 @@ pub fn render(app: &mut App, c: &mut Canvas, area: Area) {
                         "日常档"
                     }
                 ),
-                if s.performance { ORANGE } else { LIME },
+                LIME,
             )
         } else {
             ("智能闭环 · 正在采样".to_string(), LIME)
@@ -73,7 +73,7 @@ pub fn render(app: &mut App, c: &mut Canvas, area: Area) {
                 area.x + 37.0,
                 ay + 8.0,
                 10.6,
-                rgb(255, 192, 198),
+                rgb(234, 178, 182),
                 false,
                 SANS,
                 LEFT,
@@ -110,21 +110,17 @@ fn fit_alert(c: &mut Canvas, text: &str, size: f32, max_w: f32) -> String {
 }
 
 fn fan_mode_accent(mode: FanMode) -> u32 {
-    match mode {
-        FanMode::Firmware => BLUE,
-        FanMode::Adaptive => LIME,
-        FanMode::Manual => ORANGE,
-        FanMode::Extreme => RED,
-    }
+    let _ = mode;
+    LIME
 }
 
 fn draw_mode_bar(app: &mut App, c: &mut Canvas, x: f32, y: f32, w: f32, h: f32) {
     card(c, x, y, w, h, 18.0);
     let modes = [
-        (FanMode::Firmware, "固件托管", Icon::Shield, BLUE),
+        (FanMode::Firmware, "固件托管", Icon::Shield, LIME),
         (FanMode::Adaptive, "智能闭环", Icon::Wave, LIME),
-        (FanMode::Manual, "手动定速", Icon::Sliders, ORANGE),
-        (FanMode::Extreme, "G 模式满转", Icon::Bolt, RED),
+        (FanMode::Manual, "手动定速", Icon::Sliders, LIME),
+        (FanMode::Extreme, "G 模式满转", Icon::Bolt, LIME),
     ];
     let pad = 6.0;
     let gap = 8.0;
@@ -165,7 +161,7 @@ fn draw_mode_bar(app: &mut App, c: &mut Canvas, x: f32, y: f32, w: f32, h: f32) 
         let icon_col = if active || hovered {
             *accent
         } else {
-            rgb(145, 161, 183)
+            rgb(143, 157, 169)
         };
         badge(c, bx + 34.0, by + ih / 2.0, 36.0, icon_col, *ic);
         c.text(
@@ -269,7 +265,7 @@ fn draw_curve_card(app: &mut App, c: &mut Canvas, x: f32, y: f32, w: f32, h: f32
                 60.0,
                 30.0,
                 9.0,
-                if hovered { rgb(28, 42, 59) } else { PANEL_2 },
+                if hovered { rgb(31, 37, 44) } else { PANEL_2 },
             );
             c.stroke_round(
                 bx + 0.5,
@@ -314,7 +310,7 @@ fn draw_curve_card(app: &mut App, c: &mut Canvas, x: f32, y: f32, w: f32, h: f32
         bg_w - 1.0,
         bg_h - 1.0,
         12.0,
-        rgb(23, 35, 50),
+        rgb(25, 31, 37),
         1.0,
     );
 
@@ -327,9 +323,9 @@ fn draw_curve_card(app: &mut App, c: &mut Canvas, x: f32, y: f32, w: f32, h: f32
             plot_x + plot_w,
             yy,
             if d == 0.0 {
-                rgb(39, 55, 75)
+                rgb(48, 56, 65)
             } else {
-                rgb(26, 39, 55)
+                rgb(31, 37, 44)
             },
             1.0,
         );
@@ -347,7 +343,7 @@ fn draw_curve_card(app: &mut App, c: &mut Canvas, x: f32, y: f32, w: f32, h: f32
     // vertical temperature grid at the six node temperatures
     for (i, t) in CURVE_TEMPS.iter().enumerate() {
         let xx = map_x(*t, plot_x, plot_w);
-        c.line(xx, plot_y, xx, plot_y + plot_h, rgb(25, 38, 54), 1.0);
+        c.line(xx, plot_y, xx, plot_y + plot_h, rgb(31, 37, 44), 1.0);
         if i == CURVE_TEMPS.len() - 1 {
             c.text(
                 &format!("{t:.0}°"),
@@ -452,7 +448,7 @@ fn draw_curve_card(app: &mut App, c: &mut Canvas, x: f32, y: f32, w: f32, h: f32
             } else {
                 tx + 12.0
             };
-            c.fill_round(tx_label, plot_y + 4.0, tw, 20.0, 6.0, rgb(13, 29, 38));
+            c.fill_round(tx_label, plot_y + 4.0, tw, 20.0, 6.0, rgb(23, 32, 38));
             c.stroke_round(
                 tx_label + 0.5,
                 plot_y + 4.5,
@@ -477,7 +473,7 @@ fn draw_curve_card(app: &mut App, c: &mut Canvas, x: f32, y: f32, w: f32, h: f32
             let oy = map_y(d, plot_y, plot_h);
             c.fill_circle(ox, oy, 8.0, a(CYAN, 58));
             c.fill_circle(ox, oy, 4.2, CYAN);
-            c.fill_circle(ox, oy, 1.8, rgb(10, 22, 30));
+            c.fill_circle(ox, oy, 1.8, rgb(17, 23, 28));
         }
     }
 
@@ -496,7 +492,7 @@ fn draw_curve_card(app: &mut App, c: &mut Canvas, x: f32, y: f32, w: f32, h: f32
             c.fill_circle(hx, hy, r + 5.0, a(LIME, 28));
         }
         c.fill_circle(hx, hy, r, LIME);
-        c.fill_circle(hx, hy, r * 0.42, rgb(17, 28, 17));
+        c.fill_circle(hx, hy, r * 0.42, rgb(23, 32, 28));
         let label = format!("{duty:.0}%");
         let lw = c.measure(&label, 10.2, true, NUM).max(30.0) + 16.0;
         let lx = (hx - lw / 2.0).clamp(plot_x - 6.0, plot_x + plot_w - lw + 6.0);
@@ -504,7 +500,7 @@ fn draw_curve_card(app: &mut App, c: &mut Canvas, x: f32, y: f32, w: f32, h: f32
         if ly < plot_y - 10.0 {
             ly = hy + 14.0;
         }
-        c.fill_round(lx, ly, lw, 21.0, 7.0, rgb(13, 22, 19));
+        c.fill_round(lx, ly, lw, 21.0, 7.0, rgb(23, 31, 28));
         c.stroke_round(lx + 0.5, ly + 0.5, lw - 1.0, 20.0, 7.0, a(LIME, 125), 1.0);
         c.text(
             &label,
@@ -638,7 +634,7 @@ fn draw_fans_card(app: &mut App, c: &mut Canvas, x: f32, y: f32, w: f32, h: f32,
         let ry = start + i as f32 * row_h;
         let accent = accents[i];
         if i > 0 {
-            c.fill_rect(x + 22.0, ry - 2.0, w - 44.0, 1.0, rgb(24, 36, 51));
+            c.fill_rect(x + 22.0, ry - 2.0, w - 44.0, 1.0, rgb(25, 31, 37));
         }
         let r = if compact { 16.0 } else { 18.0 };
         badge(
@@ -716,6 +712,7 @@ fn draw_fans_card(app: &mut App, c: &mut Canvas, x: f32, y: f32, w: f32, h: f32,
 fn draw_manual_card(app: &mut App, c: &mut Canvas, x: f32, y: f32, w: f32, h: f32, _compact: bool) {
     card(c, x, y, w, h, 20.0);
     let slim = h < 360.0;
+    let manual_active = app.snap.fan_mode == FanMode::Manual;
     c.text(
         "手动定速",
         x + 24.0,
@@ -727,7 +724,11 @@ fn draw_manual_card(app: &mut App, c: &mut Canvas, x: f32, y: f32, w: f32, h: f3
         LEFT,
     );
     c.text(
-        "独立设定两枚风扇；建议仅在压测或固定负载时使用",
+        if manual_active {
+            "独立设定两枚风扇；建议仅在压测或固定负载时使用"
+        } else {
+            "选择顶部「手动定速」后，可独立设定两枚风扇"
+        },
         x + 24.0,
         y + (if slim { 36.0 } else { 44.0 }),
         10.8,
@@ -750,8 +751,17 @@ fn draw_manual_card(app: &mut App, c: &mut Canvas, x: f32, y: f32, w: f32, h: f3
     for i in 0..2 {
         let val = app.manual_draft[i];
         let by = labels_y[i];
-        let accent = accents[i];
-        c.text(names[i], x + 24.0, by + 4.0, 13.2, TEXT, true, SANS, LEFT);
+        let accent = if manual_active { accents[i] } else { MUTED };
+        c.text(
+            names[i],
+            x + 24.0,
+            by + 4.0,
+            13.2,
+            if manual_active { TEXT } else { MUTED },
+            true,
+            SANS,
+            LEFT,
+        );
         let val_s = format!("{val}%");
         c.text(
             &val_s,
@@ -765,7 +775,7 @@ fn draw_manual_card(app: &mut App, c: &mut Canvas, x: f32, y: f32, w: f32, h: f3
         );
         let sl_y = by + 28.0;
         let hit = Hit::Slider(ids[i]);
-        let hovered = app.hover == Some(hit) || app.drag == Some(ids[i]);
+        let hovered = manual_active && (app.hover == Some(hit) || app.drag == Some(ids[i]));
         let frac = (val.saturating_sub(MIN_USER_FAN)) as f32 / (100 - MIN_USER_FAN) as f32;
         slider(c, x + 24.0, sl_y, track_w, frac, accent, hovered);
         c.text(
@@ -788,7 +798,9 @@ fn draw_manual_card(app: &mut App, c: &mut Canvas, x: f32, y: f32, w: f32, h: f3
             SANS,
             RIGHT,
         );
-        app.region(x + 24.0, sl_y - 10.0, track_w, 28.0, hit);
+        if manual_active {
+            app.region(x + 24.0, sl_y - 10.0, track_w, 28.0, hit);
+        }
     }
 
     if !slim {
@@ -800,7 +812,7 @@ fn draw_manual_card(app: &mut App, c: &mut Canvas, x: f32, y: f32, w: f32, h: f3
             w - 49.0,
             47.0,
             10.0,
-            rgb(26, 39, 55),
+            rgb(31, 37, 44),
             1.0,
         );
         icon(c, x + 42.0, info_y + 24.0, 8.5, ORANGE, Icon::Warning);
@@ -830,9 +842,11 @@ fn draw_manual_card(app: &mut App, c: &mut Canvas, x: f32, y: f32, w: f32, h: f3
         "应用手动转速",
         ButtonKind::Primary,
         apply_hover,
-        true,
+        manual_active,
     );
-    app.region(x + 24.0, btn_y, primary_w, btn_h, Hit::ApplyManual);
+    if manual_active {
+        app.region(x + 24.0, btn_y, primary_w, btn_h, Hit::ApplyManual);
+    }
     let sec_x = x + 24.0 + primary_w + 10.0;
     let sec_hover = app.hover == Some(Hit::FanMode(FanMode::Firmware));
     button(
@@ -847,7 +861,7 @@ fn draw_manual_card(app: &mut App, c: &mut Canvas, x: f32, y: f32, w: f32, h: f3
         true,
     );
     app.region(sec_x, btn_y, 128.0, btn_h, Hit::FanMode(FanMode::Firmware));
-    if app.manual_dirty {
+    if app.manual_dirty && manual_active {
         let dx = sec_x + 128.0 + 10.0;
         if dx + 52.0 < x + w - 20.0 {
             dot(c, dx + 10.0, btn_y + btn_h / 2.0, 3.0, ORANGE);

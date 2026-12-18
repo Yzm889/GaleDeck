@@ -91,7 +91,7 @@ fn draw_scenario_card(
             w,
             h,
             18.0,
-            if hovered { rgb(19, 29, 43) } else { PANEL },
+            if hovered { rgb(20, 25, 30) } else { PANEL },
         );
         c.stroke_round(
             x + 0.5,
@@ -225,7 +225,7 @@ fn draw_detail_card(app: &mut App, c: &mut Canvas, x: f32, y: f32, w: f32, h: f3
         0,
         10.0,
     );
-    c.fill_rect(x + 24.0, y + 78.0, w - 48.0, 1.0, rgb(24, 37, 52));
+    c.fill_rect(x + 24.0, y + 78.0, w - 48.0, 1.0, rgb(25, 31, 37));
 
     // Firmware thermal profile
     c.text(
@@ -347,8 +347,8 @@ fn draw_detail_card(app: &mut App, c: &mut Canvas, x: f32, y: f32, w: f32, h: f3
     if let Some(p) = sel.power() {
         let p = p.clamped();
         let cols = [
-            ("接通电源 AC", p.boost_ac, p.epp_ac, p.max_ac, ORANGE),
-            ("仅用电池 DC", p.boost_dc, p.epp_dc, p.max_dc, CYAN),
+            ("接通电源 AC", p.boost_ac, p.epp_ac, p.max_ac, LIME),
+            ("仅用电池 DC", p.boost_dc, p.epp_dc, p.max_dc, LIME),
         ];
         let col_gap = 12.0;
         let col_w = (w - 48.0 - col_gap) / 2.0;
@@ -487,7 +487,7 @@ fn draw_automation_card(
         SANS,
         LEFT,
     );
-    c.fill_rect(x + 22.0, y + 66.0, w - 44.0, 1.0, rgb(24, 37, 52));
+    c.fill_rect(x + 22.0, y + 66.0, w - 44.0, 1.0, rgb(25, 31, 37));
     let rows = [
         (
             Hit::AutoMain,
@@ -502,7 +502,7 @@ fn draw_automation_card(
             "游戏自动 G 模式",
             "接通电源且前台命中游戏进程",
             app.snap.auto_game,
-            ORANGE,
+            LIME,
             Icon::Gamepad,
         ),
         (
@@ -510,7 +510,7 @@ fn draw_automation_card(
             "离电自动智能",
             "拔掉电源后自动切到智能日常档",
             app.snap.auto_battery,
-            CYAN,
+            LIME,
             Icon::Battery,
         ),
         (

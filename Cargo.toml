@@ -1,6 +1,6 @@
 [package]
 name = "galedeck"
-version = "0.5.0"
+version = "0.6.0"
 edition = "2021"
 rust-version = "1.82"
 description = "GaleDeck 鈥?a lightweight native performance center for Dell G-series laptops"

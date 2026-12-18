@@ -3,26 +3,28 @@
 use super::gdi::{rgb, rgba, Canvas, FontKind, Point, TextAlign};
 use crate::domain::*;
 
-pub const BG: u32 = rgb(8, 12, 19);
-pub const SIDEBAR: u32 = rgb(11, 16, 24);
-pub const PANEL: u32 = rgb(16, 23, 34);
-pub const PANEL_2: u32 = rgb(21, 30, 44);
-pub const INSET: u32 = rgb(11, 17, 26);
-pub const BORDER: u32 = rgb(27, 39, 54);
-pub const BORDER_2: u32 = rgb(40, 54, 73);
-pub const TEXT: u32 = rgb(242, 247, 252);
-pub const TEXT_2: u32 = rgb(198, 209, 223);
-pub const MUTED: u32 = rgb(134, 149, 169);
-pub const DIM: u32 = rgb(87, 102, 124);
-pub const LIME: u32 = rgb(190, 255, 72);
-pub const LIME_2: u32 = rgb(139, 226, 52);
-pub const LIME_INK: u32 = rgb(10, 19, 12);
-pub const CYAN: u32 = rgb(76, 216, 240);
-pub const ORANGE: u32 = rgb(255, 155, 78);
-pub const RED: u32 = rgb(255, 103, 118);
-pub const BLUE: u32 = rgb(108, 173, 255);
-pub const YELLOW: u32 = rgb(255, 214, 102);
-pub const VIOLET: u32 = rgb(172, 145, 255);
+// Graphite surfaces, cool-neutral type, and one restrained steel-blue accent.
+// Warm amber and muted red are reserved for state and safety; never decoration.
+pub const BG: u32 = rgb(14, 17, 20);
+pub const SIDEBAR: u32 = rgb(18, 22, 26);
+pub const PANEL: u32 = rgb(24, 29, 34);
+pub const PANEL_2: u32 = rgb(32, 38, 45);
+pub const INSET: u32 = rgb(18, 22, 27);
+pub const BORDER: u32 = rgb(42, 50, 58);
+pub const BORDER_2: u32 = rgb(58, 68, 79);
+pub const TEXT: u32 = rgb(230, 235, 240);
+pub const TEXT_2: u32 = rgb(194, 203, 213);
+pub const MUTED: u32 = rgb(139, 151, 164);
+pub const DIM: u32 = rgb(96, 109, 122);
+pub const LIME: u32 = rgb(103, 157, 190);
+pub const LIME_2: u32 = rgb(79, 127, 157);
+pub const LIME_INK: u32 = rgb(10, 16, 22);
+pub const CYAN: u32 = rgb(125, 160, 172);
+pub const ORANGE: u32 = rgb(201, 158, 100);
+pub const RED: u32 = rgb(214, 119, 122);
+pub const BLUE: u32 = rgb(103, 157, 190);
+pub const YELLOW: u32 = rgb(198, 174, 120);
+pub const VIOLET: u32 = rgb(152, 163, 176);
 
 pub const SANS: FontKind = FontKind::Sans;
 pub const NUM: FontKind = FontKind::Num;
@@ -78,57 +80,64 @@ pub struct ScenarioMeta {
 }
 
 pub fn scenario_meta(id: ScenarioId) -> ScenarioMeta {
+    let accent = if id == ScenarioId::Custom {
+        MUTED
+    } else {
+        BLUE
+    };
+    let soft = PANEL_2;
+    let deep = PANEL;
     match id {
         ScenarioId::Quiet => ScenarioMeta {
             id,
-            accent: CYAN,
-            soft: rgb(19, 47, 56),
-            deep: rgb(17, 31, 40),
+            accent,
+            soft,
+            deep,
             english: "QUIET",
             index: "01",
             icon: Icon::Moon,
         },
         ScenarioId::Balanced => ScenarioMeta {
             id,
-            accent: LIME,
-            soft: rgb(36, 50, 26),
-            deep: rgb(23, 34, 21),
+            accent,
+            soft,
+            deep,
             english: "NORMAL",
             index: "02",
             icon: Icon::Gauge,
         },
         ScenarioId::GMode => ScenarioMeta {
             id,
-            accent: ORANGE,
-            soft: rgb(61, 39, 24),
-            deep: rgb(37, 26, 19),
+            accent,
+            soft,
+            deep,
             english: "G MODE",
             index: "03",
             icon: Icon::Bolt,
         },
         ScenarioId::Smart => ScenarioMeta {
             id,
-            accent: BLUE,
-            soft: rgb(26, 43, 69),
-            deep: rgb(19, 31, 51),
+            accent,
+            soft,
+            deep,
             english: "SMART",
             index: "04",
             icon: Icon::Smart,
         },
         ScenarioId::Manual => ScenarioMeta {
             id,
-            accent: VIOLET,
-            soft: rgb(40, 34, 65),
-            deep: rgb(27, 24, 44),
+            accent,
+            soft,
+            deep,
             english: "MANUAL",
             index: "05",
             icon: Icon::Sliders,
         },
         ScenarioId::Custom => ScenarioMeta {
             id,
-            accent: VIOLET,
-            soft: rgb(40, 34, 65),
-            deep: rgb(27, 24, 44),
+            accent,
+            soft,
+            deep,
             english: "LEGACY CUSTOM",
             index: "--",
             icon: Icon::Sliders,
@@ -266,16 +275,16 @@ pub fn chip(
     let tw = c.measure(text, size, false, SANS);
     let w = tw + 20.0;
     let h = size + 13.0;
-    c.fill_round(x, y, w, h, h / 2.0, bg);
+    // Compact engineering tags: small corner radius, never neon capsules.
+    c.fill_round(x, y, w, h, 4.0, bg);
     if border != 0 {
-        c.stroke_round(x + 0.5, y + 0.5, w - 1.0, h - 1.0, h / 2.0, border, 1.0);
+        c.stroke_round(x + 0.5, y + 0.5, w - 1.0, h - 1.0, 4.0, border, 1.0);
     }
     c.text(text, x + 10.0, y + 4.5, size, fg, false, SANS, LEFT);
     w
 }
 
 pub fn dot(c: &mut Canvas, cx: f32, cy: f32, r: f32, color: u32) {
-    c.fill_circle(cx, cy, r + 3.0, a(color, 36));
     c.fill_circle(cx, cy, r, color);
 }
 
@@ -284,28 +293,20 @@ pub fn toggle(c: &mut Canvas, x: f32, y: f32, on: bool, accent: u32) {
     let h = 26.0;
     if on {
         c.fill_round(x, y, w, h, h / 2.0, accent);
-        c.fill_circle(x + w - 13.0, y + h / 2.0, 9.0, LIME_INK);
+        c.fill_circle(x + w - 13.0, y + h / 2.0, 9.0, TEXT);
     } else {
-        c.fill_round(x, y, w, h, h / 2.0, rgb(34, 46, 62));
+        c.fill_round(x, y, w, h, h / 2.0, rgb(37, 44, 52));
         c.stroke_round(x + 0.5, y + 0.5, w - 1.0, h - 1.0, h / 2.0, BORDER_2, 1.0);
-        c.fill_circle(x + 13.0, y + h / 2.0, 8.5, rgb(154, 168, 185));
+        c.fill_circle(x + 13.0, y + h / 2.0, 8.5, rgb(137, 148, 159));
     }
 }
 
 pub fn progress(c: &mut Canvas, x: f32, y: f32, w: f32, h: f32, pct: f32, accent: u32) {
     let pct = pct.clamp(0.0, 100.0);
-    c.fill_round(x, y, w, h, h / 2.0, rgb(24, 35, 49));
+    c.fill_round(x, y, w, h, h / 2.0, rgb(40, 48, 57));
     if pct > 0.5 {
         let fw = (w * pct / 100.0).max(h);
-        c.fill_round_h(
-            x,
-            y,
-            fw.min(w),
-            h,
-            h / 2.0,
-            accent,
-            super::gdi::mix(accent, TEXT, 0.15),
-        );
+        c.fill_round(x, y, fw.min(w), h, h / 2.0, accent);
     }
 }
 
@@ -321,28 +322,16 @@ pub fn slider(
 ) -> f32 {
     let h = 8.0;
     let pct = value.clamp(0.0, 1.0);
-    c.fill_round(x, y, w, h, 4.0, rgb(25, 36, 51));
+    c.fill_round(x, y, w, h, 4.0, rgb(45, 54, 63));
     let kx = x + w * pct;
     if pct > 0.0 {
-        c.fill_round_h(
-            x,
-            y,
-            (kx - x).max(4.0),
-            h,
-            4.0,
-            super::gdi::mix(accent, rgb(0, 0, 0), 0.25),
-            accent,
-        );
+        c.fill_round(x, y, (kx - x).max(4.0), h, 4.0, accent);
     }
-    let kr = if hovered { 10.0 } else { 8.5 };
-    c.fill_circle(
-        kx,
-        y + h / 2.0,
-        kr + 5.0,
-        a(accent, if hovered { 50 } else { 32 }),
-    );
+    let kr = if hovered { 9.0 } else { 8.0 };
+    if hovered {
+        c.fill_circle(kx, y + h / 2.0, kr + 3.0, a(accent, 70));
+    }
     c.fill_circle(kx, y + h / 2.0, kr, TEXT);
-    c.fill_circle(kx, y + h / 2.0, kr - 3.5, accent);
     kx
 }
 
@@ -357,7 +346,7 @@ pub fn button(
     hovered: bool,
     enabled: bool,
 ) {
-    let r = (h * 0.32).min(13.0);
+    let r = (h * 0.32).min(6.0);
     match kind {
         ButtonKind::Primary => {
             let col = if enabled {
@@ -367,7 +356,7 @@ pub fn button(
                     LIME
                 }
             } else {
-                rgb(103, 126, 68)
+                rgb(64, 79, 92)
             };
             c.fill_round(x, y, w, h, r, col);
             c.text(
@@ -382,7 +371,7 @@ pub fn button(
             );
         }
         ButtonKind::Secondary => {
-            let bg = if hovered { rgb(30, 43, 61) } else { PANEL_2 };
+            let bg = if hovered { rgb(44, 52, 61) } else { PANEL_2 };
             c.fill_round(x, y, w, h, r, bg);
             c.stroke_round(
                 x + 0.5,
@@ -390,7 +379,7 @@ pub fn button(
                 w - 1.0,
                 h - 1.0,
                 r,
-                if hovered { a(LIME, 140) } else { BORDER_2 },
+                if hovered { a(LIME, 170) } else { BORDER_2 },
                 1.0,
             );
             c.text(
@@ -406,9 +395,9 @@ pub fn button(
         }
         ButtonKind::Danger => {
             let bg = if hovered {
-                rgba(255, 103, 118, 46)
+                rgba(214, 119, 122, 44)
             } else {
-                rgba(255, 103, 118, 22)
+                rgba(214, 119, 122, 22)
             };
             c.fill_round(x, y, w, h, r, bg);
             c.stroke_round(
@@ -432,11 +421,7 @@ pub fn button(
             );
         }
         ButtonKind::Soft => {
-            let bg = if hovered {
-                rgb(28, 41, 57)
-            } else {
-                rgb(22, 32, 47)
-            };
+            let bg = if hovered { rgb(40, 48, 57) } else { PANEL_2 };
             c.fill_round(x, y, w, h, r, bg);
             c.text(
                 label,
@@ -460,7 +445,7 @@ pub enum ButtonKind {
     Soft,
 }
 
-/// Circular icon badge with tinted background.
+/// Neutral icon tile: the glyph may carry state colour, the tile never glows.
 pub fn badge(c: &mut Canvas, cx: f32, cy: f32, size: f32, color: u32, kind: Icon) {
     c.fill_round(
         cx - size / 2.0,
@@ -468,7 +453,7 @@ pub fn badge(c: &mut Canvas, cx: f32, cy: f32, size: f32, color: u32, kind: Icon
         size,
         size,
         size * 0.32,
-        a(color, 30),
+        rgb(36, 43, 51),
     );
     icon(c, cx, cy, size * 0.48, color, kind);
 }
