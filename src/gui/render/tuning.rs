@@ -49,7 +49,7 @@ pub fn render(app: &mut App, c: &mut Canvas, area: Area) {
 }
 
 fn draw_tuner_card(app: &mut App, c: &mut Canvas, x: f32, y: f32, w: f32, h: f32, compact: bool) {
-    card(c, x, y, w, h, 20.0);
+    card(c, x, y, w, h, 8.0);
     c.text(
         "处理器电源策略",
         x + 24.0,
@@ -60,8 +60,13 @@ fn draw_tuner_card(app: &mut App, c: &mut Canvas, x: f32, y: f32, w: f32, h: f32
         SANS,
         LEFT,
     );
+    let narrow = w < 650.0;
     c.text(
-        "直接映射到当前 Windows 电源方案的 PROCESSOR_SETTINGS 子项，不需要安装驱动或服务",
+        if narrow {
+            "写入当前 Windows 电源方案，无需安装驱动或服务"
+        } else {
+            "直接映射到当前 Windows 电源方案的 PROCESSOR_SETTINGS 子项，不需要安装驱动或服务"
+        },
         x + 24.0,
         y + (if compact { 38.0 } else { 44.0 }),
         10.8,
@@ -70,24 +75,80 @@ fn draw_tuner_card(app: &mut App, c: &mut Canvas, x: f32, y: f32, w: f32, h: f32
         SANS,
         LEFT,
     );
-    if app.power_dirty {
-        let text = "有未应用的更改";
-        let tw = c.measure(text, 10.2, false, SANS) + 20.0;
-        chip(
-            c,
-            text,
-            x + w - 24.0 - tw,
-            y + 17.0,
-            ORANGE,
-            a(ORANGE, 24),
-            0,
+    let preset_ids = [ScenarioId::Quiet, ScenarioId::Balanced, ScenarioId::GMode];
+    let preset_labels = ["静音", "正常", "G 性能"];
+    let preset_total = 64.0 * 3.0 + 6.0 * 2.0;
+    let preset_y = y + if narrow { 58.0 } else { 14.0 };
+    let mut preset_x = if narrow {
+        x + 24.0
+    } else {
+        x + w - 24.0 - preset_total
+    };
+    if !narrow {
+        c.text(
+            "快速预设",
+            preset_x - 58.0,
+            y + 24.0,
             10.2,
+            DIM,
+            false,
+            SANS,
+            LEFT,
         );
+    }
+    for (idx, (sid, label)) in preset_ids.iter().zip(preset_labels).enumerate() {
+        let hit = Hit::PowerPreset(idx as u8);
+        let selected = sid
+            .power()
+            .map(|p| p.clamped() == app.power_draft)
+            .unwrap_or(false);
+        let hovered = app.hover == Some(hit);
+        c.fill_round(
+            preset_x,
+            preset_y,
+            64.0,
+            30.0,
+            6.0,
+            if selected {
+                a(LIME, 28)
+            } else if hovered {
+                PANEL_2
+            } else {
+                INSET
+            },
+        );
+        c.stroke_round(
+            preset_x + 0.5,
+            preset_y + 0.5,
+            63.0,
+            29.0,
+            6.0,
+            if selected {
+                a(LIME, 150)
+            } else if hovered {
+                BORDER_2
+            } else {
+                BORDER
+            },
+            1.0,
+        );
+        c.text(
+            label,
+            preset_x + 32.0,
+            preset_y + 7.0,
+            10.8,
+            if selected { LIME } else { TEXT_2 },
+            selected,
+            SANS,
+            CENTER,
+        );
+        app.region(preset_x, preset_y, 64.0, 30.0, hit);
+        preset_x += 70.0;
     }
 
     let btn_h = 42.0;
     let btn_y = y + h - 58.0;
-    let panel_y = y + 78.0;
+    let panel_y = y + if narrow { 100.0 } else { 78.0 };
     let panel_h = (btn_y - 16.0 - panel_y).max(320.0);
     let inner_x = x + 24.0;
     let inner_w = w - 48.0;
@@ -178,26 +239,30 @@ fn draw_channel(app: &mut App, c: &mut Canvas, x: f32, y: f32, w: f32, h: f32, c
     } else {
         "仅用电池"
     };
+    let compact_channel = w < 240.0;
     let code = if on_ac { "AC" } else { "DC" };
     let ic = if on_ac { Icon::Bolt } else { Icon::Battery };
     badge(c, x + 30.0, y + 30.0, 32.0, accent, ic);
     c.text(label, x + 54.0, y + 17.0, 14.0, TEXT, true, SANS, LEFT);
-    let label_w = c.measure(label, 14.0, true, SANS);
-    c.text(
-        code,
-        x + 54.0 + label_w + 7.0,
-        y + 20.0,
-        10.0,
-        accent,
-        true,
-        NUM,
-        LEFT,
-    );
+    if !compact_channel {
+        let label_w = c.measure(label, 14.0, true, SANS);
+        c.text(
+            code,
+            x + 54.0 + label_w + 7.0,
+            y + 20.0,
+            10.0,
+            accent,
+            true,
+            NUM,
+            LEFT,
+        );
+    }
     let active = app.snap.system.on_ac == on_ac;
-    let tag = if active {
-        "当前生效"
-    } else {
-        "待机通道"
+    let tag = match (active, compact_channel) {
+        (true, true) => "当前",
+        (false, true) => "待机",
+        (true, false) => "当前生效",
+        (false, false) => "待机通道",
     };
     let tw = c.measure(tag, 9.8, false, SANS) + 18.0;
     chip(
@@ -330,7 +395,20 @@ fn draw_channel(app: &mut App, c: &mut Canvas, x: f32, y: f32, w: f32, h: f32, c
 
     let extra = ((h - 372.0) * 0.32).clamp(0.0, 48.0);
     let epp_y = y + 202.0 + extra * 0.55;
-    c.text("能效偏好 EPP", ix, epp_y, 12.2, TEXT_2, true, SANS, LEFT);
+    c.text(
+        if compact_channel {
+            "能效 EPP"
+        } else {
+            "能效偏好 EPP"
+        },
+        ix,
+        epp_y,
+        if compact_channel { 11.2 } else { 12.2 },
+        TEXT_2,
+        true,
+        SANS,
+        LEFT,
+    );
     let epp_word = if epp <= 20 {
         "偏向性能"
     } else if epp >= 70 {
@@ -342,7 +420,7 @@ fn draw_channel(app: &mut App, c: &mut Canvas, x: f32, y: f32, w: f32, h: f32, c
         &format!("{epp}  ·  {epp_word}"),
         x + w - 16.0,
         epp_y - 3.0,
-        16.5,
+        if compact_channel { 14.0 } else { 16.5 },
         accent,
         true,
         NUM,
@@ -379,16 +457,18 @@ fn draw_channel(app: &mut App, c: &mut Canvas, x: f32, y: f32, w: f32, h: f32, c
         SANS,
         LEFT,
     );
-    c.text(
-        "50 · 平衡",
-        ix + iw / 2.0,
-        epp_y + 44.0,
-        9.4,
-        DIM,
-        false,
-        SANS,
-        CENTER,
-    );
+    if !compact_channel {
+        c.text(
+            "50 · 平衡",
+            ix + iw / 2.0,
+            epp_y + 44.0,
+            9.4,
+            DIM,
+            false,
+            SANS,
+            CENTER,
+        );
+    }
     c.text(
         "100 · 能效优先",
         ix + iw,
@@ -449,7 +529,7 @@ fn draw_channel(app: &mut App, c: &mut Canvas, x: f32, y: f32, w: f32, h: f32, c
 }
 
 fn draw_gpu_card(app: &mut App, c: &mut Canvas, x: f32, y: f32, w: f32, h: f32, compact: bool) {
-    card(c, x, y, w, h, 20.0);
+    card(c, x, y, w, h, 8.0);
     let gpu = app.snap.gpu.clone();
     let supported = gpu.supported;
     let accent = if !supported {
@@ -605,7 +685,9 @@ fn draw_gpu_card(app: &mut App, c: &mut Canvas, x: f32, y: f32, w: f32, h: f32, 
         gpu.enabled && supported,
         LIME,
     );
-    app.region(ix, row_y, iw, 52.0, toggle_hit);
+    if supported {
+        app.region(ix, row_y, iw, 52.0, toggle_hit);
+    }
 
     let slider_y = y + 250.0;
     let draw_offset = |app: &mut App,
@@ -660,7 +742,9 @@ fn draw_gpu_card(app: &mut App, c: &mut Canvas, x: f32, y: f32, w: f32, h: f32, 
             SANS,
             RIGHT,
         );
-        app.region(ix, sy + 15.0, iw, 28.0, hit);
+        if supported {
+            app.region(ix, sy + 15.0, iw, 28.0, hit);
+        }
     };
     draw_offset(
         app,
@@ -698,7 +782,9 @@ fn draw_gpu_card(app: &mut App, c: &mut Canvas, x: f32, y: f32, w: f32, h: f32, 
         apply_hover,
         supported,
     );
-    app.region(ix, btn_y, 170.0, 40.0, Hit::ApplyGpu);
+    if supported {
+        app.region(ix, btn_y, 170.0, 40.0, Hit::ApplyGpu);
+    }
     let reset_hover = app.hover == Some(Hit::ResetGpu);
     button(
         c,
@@ -711,7 +797,9 @@ fn draw_gpu_card(app: &mut App, c: &mut Canvas, x: f32, y: f32, w: f32, h: f32, 
         reset_hover,
         supported,
     );
-    app.region(ix + 180.0, btn_y, iw - 180.0, 40.0, Hit::ResetGpu);
+    if supported {
+        app.region(ix + 180.0, btn_y, iw - 180.0, 40.0, Hit::ResetGpu);
+    }
 
     let ev_y = y + 442.0;
     let ev_h = (h - 464.0).max(92.0);

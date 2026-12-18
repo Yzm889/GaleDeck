@@ -177,21 +177,26 @@ fn launch_gui(raw: &[String]) -> Result<(), String> {
     // relaunch when this process was already elevated. Dropping the guard
     // closes the kernel mutex; a crash releases it automatically.
     #[cfg(all(windows, feature = "windows-gui"))]
-    let _instance_guard = match gui::instance::InstanceGuard::acquire()? {
-        Some(guard) => {
-            // A v0.6.1 or older instance has no mutex. Do not let an upgrade
-            // run beside it and fight over firmware or GPU offsets.
-            if gui::instance::legacy_window_present() {
-                drop(guard);
+    let _instance_guard = if a.simulate && a.screenshot.is_some() {
+        // Hidden, isolated screenshot runs must not activate a real instance.
+        None
+    } else {
+        Some(match gui::instance::InstanceGuard::acquire()? {
+            Some(guard) => {
+                // A v0.6.1 or older instance has no mutex. Do not let an upgrade
+                // run beside it and fight over firmware or GPU offsets.
+                if gui::instance::legacy_window_present() {
+                    drop(guard);
+                    gui::instance::notify_existing_instance();
+                    return Ok(());
+                }
+                guard
+            }
+            None => {
                 gui::instance::notify_existing_instance();
                 return Ok(());
             }
-            guard
-        }
-        None => {
-            gui::instance::notify_existing_instance();
-            return Ok(());
-        }
+        })
     };
     gui::run(a)
 }

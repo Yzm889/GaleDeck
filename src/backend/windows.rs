@@ -10,7 +10,7 @@ use std::ffi::c_void;
 use std::mem::size_of;
 use std::os::windows::process::CommandExt;
 use std::process::Command as ProcessCommand;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use windows::core::{w, GUID, PWSTR};
 use windows::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, WIN32_ERROR};
 use windows::Win32::System::Com::CoTaskMemFree;
@@ -29,6 +29,98 @@ const PERFBOOSTMODE: GUID = GUID::from_u128(0xbe337238_0d82_4146_a960_4f3749d470
 const PERFEPP: GUID = GUID::from_u128(0x36687f9e_e3a5_4dbf_b1dc_15eb381c6863);
 const PROCTHROTTLEMAX: GUID = GUID::from_u128(0xbc5038f7_23e0_4960_96da_33abaf5935ec);
 
+/// The first ACPI WMI read can transiently lose to Dell/AWCC components while
+/// they initialize or release the provider. Only classify read-probe failures;
+/// write commands must never be retried automatically.
+fn transient_awcc_probe_error(error: &str) -> bool {
+    let lower = error.to_ascii_lowercase();
+    [
+        "access denied",
+        "access is denied",
+        "拒绝访问",
+        "0x80041003",
+        "0x80070005",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
+fn retry_awcc_startup_probe(
+    mut read: impl FnMut() -> Result<u32, String>,
+    mut sleep: impl FnMut(Duration),
+) -> Result<u32, String> {
+    const RETRY_DELAYS: [Duration; 2] = [Duration::from_millis(200), Duration::from_millis(500)];
+    let mut retries = 0;
+    loop {
+        match read() {
+            Ok(info) => return Ok(info),
+            Err(error) if retries < RETRY_DELAYS.len() && transient_awcc_probe_error(&error) => {
+                sleep(RETRY_DELAYS[retries]);
+                retries += 1;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+#[cfg(test)]
+mod awcc_probe_tests {
+    use super::{retry_awcc_startup_probe, transient_awcc_probe_error};
+    use std::time::Duration;
+
+    #[test]
+    fn only_access_denied_probe_errors_are_retryable() {
+        assert!(transient_awcc_probe_error(
+            "Thermal_Information(0x00000002) 调用失败：invoke: Access denied"
+        ));
+        assert!(transient_awcc_probe_error(
+            "WBEM_E_ACCESS_DENIED 0x80041003"
+        ));
+        assert!(transient_awcc_probe_error("调用失败：拒绝访问"));
+        assert!(!transient_awcc_probe_error("AWCC 资源枚举不完整"));
+        assert!(!transient_awcc_probe_error("AWCC WMI 桥接进程已退出"));
+    }
+
+    #[test]
+    fn startup_probe_retries_twice_then_returns_the_successful_read() {
+        let mut attempts = 0;
+        let mut delays = Vec::new();
+        let value = retry_awcc_startup_probe(
+            || {
+                attempts += 1;
+                if attempts < 3 {
+                    Err("invoke: Access denied".into())
+                } else {
+                    Ok(0x0400_0202)
+                }
+            },
+            |delay| delays.push(delay),
+        )
+        .expect("third read succeeds");
+        assert_eq!(value, 0x0400_0202);
+        assert_eq!(attempts, 3);
+        assert_eq!(
+            delays,
+            [Duration::from_millis(200), Duration::from_millis(500)]
+        );
+    }
+
+    #[test]
+    fn startup_probe_does_not_retry_unrelated_errors() {
+        let mut attempts = 0;
+        let error = retry_awcc_startup_probe(
+            || {
+                attempts += 1;
+                Err("AWCC 资源枚举不完整".into())
+            },
+            |_| panic!("unrelated errors must not sleep"),
+        )
+        .expect_err("original error is preserved");
+        assert_eq!(attempts, 1);
+        assert_eq!(error, "AWCC 资源枚举不完整");
+    }
+}
+
 struct WmiAwcc {
     bridge: AwccBridge,
     fan_ids: Vec<u32>,
@@ -37,6 +129,13 @@ struct WmiAwcc {
 }
 
 impl WmiAwcc {
+    fn read_startup_info(&mut self) -> Result<u32, String> {
+        retry_awcc_startup_probe(
+            || self.call_raw("Thermal_Information", 0x02),
+            |delay| std::thread::sleep(delay),
+        )
+    }
+
     fn connect() -> Result<Self, String> {
         let bridge = AwccBridge::connect()?;
         let mut this = Self {
@@ -45,7 +144,7 @@ impl WmiAwcc {
             sensor_ids: Vec::new(),
             fan_sensor_map: Vec::new(),
         };
-        let info = this.call_raw("Thermal_Information", 0x02)?;
+        let info = this.read_startup_info()?;
         let fan_count = (info & 0xFF) as usize;
         let sensor_count = ((info >> 8) & 0xFF) as usize;
         let unknown_count = ((info >> 16) & 0xFF) as usize;

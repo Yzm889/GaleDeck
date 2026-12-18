@@ -115,7 +115,7 @@ fn fan_mode_accent(mode: FanMode) -> u32 {
 }
 
 fn draw_mode_bar(app: &mut App, c: &mut Canvas, x: f32, y: f32, w: f32, h: f32) {
-    card(c, x, y, w, h, 18.0);
+    card(c, x, y, w, h, 8.0);
     let modes = [
         (FanMode::Firmware, "固件托管", Icon::Shield, LIME),
         (FanMode::Adaptive, "智能闭环", Icon::Wave, LIME),
@@ -224,7 +224,7 @@ fn curve_duty_at(curve: &[u8], temp: f32) -> f32 {
 }
 
 fn draw_curve_card(app: &mut App, c: &mut Canvas, x: f32, y: f32, w: f32, h: f32, compact: bool) {
-    card(c, x, y, w, h, 20.0);
+    card(c, x, y, w, h, 8.0);
     c.text(
         "智能温控曲线",
         x + 24.0,
@@ -246,10 +246,21 @@ fn draw_curve_card(app: &mut App, c: &mut Canvas, x: f32, y: f32, w: f32, h: f32
         LEFT,
     );
 
-    // Preset chips, right aligned.
+    // Preset chips move below the subtitle when the curve card is narrow.
     let presets = curve_presets();
-    let mut bx = x + w - 24.0 - (60.0 * 3.0 + 6.0 * 2.0);
-    let by = y + if compact { 12.0 } else { 16.0 };
+    let stack_presets = w < 620.0;
+    let mut bx = if stack_presets {
+        x + 24.0
+    } else {
+        x + w - 24.0 - (60.0 * 3.0 + 6.0 * 2.0)
+    };
+    let by = y + if stack_presets {
+        60.0
+    } else if compact {
+        12.0
+    } else {
+        16.0
+    };
     let active_curve = app.curve_draft.clone();
     for (i, (name, duties)) in presets.iter().enumerate() {
         let hit = Hit::CurvePreset(i as u8);
@@ -292,7 +303,13 @@ fn draw_curve_card(app: &mut App, c: &mut Canvas, x: f32, y: f32, w: f32, h: f32
     }
 
     let plot_x = x + 64.0;
-    let plot_y = y + if compact { 86.0 } else { 98.0 };
+    let plot_y = y + if stack_presets {
+        112.0
+    } else if compact {
+        86.0
+    } else {
+        98.0
+    };
     let plot_w = w - 64.0 - 30.0;
     let bottom_reserve = if compact { 106.0 } else { 114.0 };
     let plot_h = (h - (plot_y - y) - bottom_reserve).max(160.0);
@@ -371,7 +388,7 @@ fn draw_curve_card(app: &mut App, c: &mut Canvas, x: f32, y: f32, w: f32, h: f32
     c.text(
         "风扇占空比",
         x + 24.0,
-        plot_y - 29.0,
+        plot_y - if stack_presets { 17.0 } else { 29.0 },
         9.5,
         DIM,
         false,
@@ -567,7 +584,7 @@ fn draw_curve_card(app: &mut App, c: &mut Canvas, x: f32, y: f32, w: f32, h: f32
 }
 
 fn draw_fans_card(app: &mut App, c: &mut Canvas, x: f32, y: f32, w: f32, h: f32, compact: bool) {
-    card(c, x, y, w, h, 20.0);
+    card(c, x, y, w, h, 8.0);
     c.text(
         "实时风扇",
         x + 22.0,
@@ -710,7 +727,7 @@ fn draw_fans_card(app: &mut App, c: &mut Canvas, x: f32, y: f32, w: f32, h: f32,
 }
 
 fn draw_manual_card(app: &mut App, c: &mut Canvas, x: f32, y: f32, w: f32, h: f32, _compact: bool) {
-    card(c, x, y, w, h, 20.0);
+    card(c, x, y, w, h, 8.0);
     let slim = h < 360.0;
     let manual_active = app.snap.fan_mode == FanMode::Manual;
     c.text(
@@ -831,7 +848,12 @@ fn draw_manual_card(app: &mut App, c: &mut Canvas, x: f32, y: f32, w: f32, h: f3
         }
     }
 
-    let primary_w = if slim { 166.0 } else { 178.0 };
+    let primary_w = if slim {
+        ((w - 58.0) * 0.58).max(126.0)
+    } else {
+        178.0
+    };
+    let secondary_w = if slim { w - 58.0 - primary_w } else { 128.0 };
     let apply_hover = app.hover == Some(Hit::ApplyManual);
     button(
         c,
@@ -853,16 +875,22 @@ fn draw_manual_card(app: &mut App, c: &mut Canvas, x: f32, y: f32, w: f32, h: f3
         c,
         sec_x,
         btn_y,
-        128.0,
+        secondary_w,
         btn_h,
         "交还固件",
         ButtonKind::Secondary,
         sec_hover,
         true,
     );
-    app.region(sec_x, btn_y, 128.0, btn_h, Hit::FanMode(FanMode::Firmware));
+    app.region(
+        sec_x,
+        btn_y,
+        secondary_w,
+        btn_h,
+        Hit::FanMode(FanMode::Firmware),
+    );
     if app.manual_dirty && manual_active {
-        let dx = sec_x + 128.0 + 10.0;
+        let dx = sec_x + secondary_w + 10.0;
         if dx + 52.0 < x + w - 20.0 {
             dot(c, dx + 10.0, btn_y + btn_h / 2.0, 3.0, ORANGE);
             c.text(

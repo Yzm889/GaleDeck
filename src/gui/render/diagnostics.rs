@@ -1,4 +1,4 @@
-use super::super::app::App;
+use super::super::app::{log_matches_filter, App, Hit};
 use super::super::gdi::{rgb, Canvas};
 use super::super::theme::*;
 use super::{header_status, page_header, Area};
@@ -35,7 +35,7 @@ pub fn render(app: &mut App, c: &mut Canvas, area: Area) {
 }
 
 fn draw_device_card(app: &mut App, c: &mut Canvas, x: f32, y: f32, w: f32, h: f32, compact: bool) {
-    card(c, x, y, w, h, 20.0);
+    card(c, x, y, w, h, 8.0);
     let s = &app.snap;
     let caps = &s.caps;
     badge(c, x + 38.0, y + 30.0, 32.0, CYAN, Icon::Chip);
@@ -199,7 +199,8 @@ fn draw_device_card(app: &mut App, c: &mut Canvas, x: f32, y: f32, w: f32, h: f3
     );
     cy += 23.0;
     let footer_h = 38.0;
-    let limit = y + h - footer_h - 10.0;
+    let safety_h = if compact { 96.0 } else { 112.0 };
+    let limit = y + h - footer_h - safety_h - 18.0;
     let row_h = if compact { 24.0 } else { 26.0 };
     let max_rows = ((limit - cy) / row_h).max(0.0).floor() as usize;
     if caps.sensors.is_empty() {
@@ -260,6 +261,60 @@ fn draw_device_card(app: &mut App, c: &mut Canvas, x: f32, y: f32, w: f32, h: f3
             );
         }
     }
+    // Fixed safety summary keeps the device column useful even when firmware
+    // exposes only a small number of sensors.
+    let sy = y + h - footer_h - safety_h;
+    c.fill_round(x + 18.0, sy, w - 36.0, safety_h - 8.0, 8.0, INSET);
+    c.stroke_round(
+        x + 18.5,
+        sy + 0.5,
+        w - 37.0,
+        safety_h - 9.0,
+        8.0,
+        BORDER,
+        1.0,
+    );
+    c.text(
+        "运行保障",
+        x + 32.0,
+        sy + 10.0,
+        11.0,
+        TEXT,
+        true,
+        SANS,
+        LEFT,
+    );
+    let rollback = if s.rollback_available {
+        "已捕获 · 可恢复接管前状态"
+    } else {
+        "尚未接管硬件"
+    };
+    let gpu = if s.gpu.supported {
+        format!(
+            "回读核心 {:+} / 显存 {:+} MHz",
+            s.gpu.current.core_mhz, s.gpu.current.mem_mhz
+        )
+    } else {
+        "当前设备不可用".into()
+    };
+    for (idx, (label, value, color)) in [
+        ("控制架构", "本地 Agent · 无系统服务".into(), CYAN),
+        (
+            "回滚基线",
+            rollback.into(),
+            if s.rollback_available { LIME } else { MUTED },
+        ),
+        ("GPU 调频", gpu, if s.gpu.supported { LIME } else { MUTED }),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let ry = sy + 31.0 + idx as f32 * 22.0;
+        dot(c, x + 35.0, ry + 6.0, 2.4, *color);
+        c.text(label, x + 45.0, ry, 9.8, MUTED, false, SANS, LEFT);
+        c.text(value, x + w - 32.0, ry, 9.8, TEXT_2, false, SANS, RIGHT);
+    }
+
     // Runtime footer
     let fy = y + h - footer_h;
     c.fill_rect(x + 22.0, fy, w - 44.0, 1.0, rgb(25, 31, 37));
@@ -305,8 +360,8 @@ fn fit_text(c: &mut Canvas, text: &str, size: f32, bold: bool, max_w: f32) -> St
 }
 
 fn draw_log_card(app: &mut App, c: &mut Canvas, x: f32, y: f32, w: f32, h: f32, compact: bool) {
-    card(c, x, y, w, h, 20.0);
-    let s = &app.snap;
+    card(c, x, y, w, h, 8.0);
+    let s = app.snap.clone();
     c.text(
         "运行日志",
         x + 22.0,
@@ -327,8 +382,59 @@ fn draw_log_card(app: &mut App, c: &mut Canvas, x: f32, y: f32, w: f32, h: f32, 
         SANS,
         LEFT,
     );
-    let total = app.logs.len();
-    let count_txt = format!("{total} 条");
+    let filters = [("全部", 0u8), ("操作", 1), ("告警", 2), ("错误", 3)];
+    for (idx, (label, filter)) in filters.iter().enumerate() {
+        let fx = x + 22.0 + idx as f32 * 52.0;
+        let hit = Hit::LogFilter(*filter);
+        let active = app.log_filter == *filter;
+        let hovered = app.hover == Some(hit);
+        c.fill_round(
+            fx,
+            y + 58.0,
+            48.0,
+            28.0,
+            6.0,
+            if active {
+                a(LIME, 28)
+            } else if hovered {
+                PANEL_2
+            } else {
+                INSET
+            },
+        );
+        c.stroke_round(
+            fx + 0.5,
+            y + 58.5,
+            47.0,
+            27.0,
+            6.0,
+            if active { a(LIME, 145) } else { BORDER },
+            1.0,
+        );
+        c.text(
+            label,
+            fx + 24.0,
+            y + 65.0,
+            10.2,
+            if active { LIME } else { TEXT_2 },
+            active,
+            SANS,
+            CENTER,
+        );
+        app.region(fx, y + 58.0, 48.0, 28.0, hit);
+    }
+    let filtered: Vec<usize> = app
+        .logs
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, entry)| log_matches_filter(app.log_filter, entry.level).then_some(idx))
+        .collect();
+    let total = filtered.len();
+    let count_txt = if app.log_filter == 0 {
+        format!("{total} 条")
+    } else {
+        format!("{total} / {} 条", app.logs.len())
+    };
     let cw = c.measure(&count_txt, 9.8, false, SANS) + 18.0;
     chip(
         c,
@@ -340,7 +446,23 @@ fn draw_log_card(app: &mut App, c: &mut Canvas, x: f32, y: f32, w: f32, h: f32, 
         0,
         9.8,
     );
-    c.fill_rect(x + 22.0, y + 53.0, w - 44.0, 1.0, rgb(25, 31, 37));
+    let clear_x = x + w - 104.0;
+    let clear_enabled = !app.logs.is_empty();
+    button(
+        c,
+        clear_x,
+        y + 58.0,
+        82.0,
+        28.0,
+        "清空视图",
+        ButtonKind::Soft,
+        app.hover == Some(Hit::ClearLogs),
+        clear_enabled,
+    );
+    if clear_enabled {
+        app.region(clear_x, y + 58.0, 82.0, 28.0, Hit::ClearLogs);
+    }
+    c.fill_rect(x + 22.0, y + 94.0, w - 44.0, 1.0, rgb(25, 31, 37));
 
     // Priority notice strip at the bottom when something needs attention.
     let alert: Option<(String, u32, u32, Icon)> = if let Some(f) = &app.fatal {
@@ -362,7 +484,7 @@ fn draw_log_card(app: &mut App, c: &mut Canvas, x: f32, y: f32, w: f32, h: f32, 
         None
     };
     let alert_h = if alert.is_some() { 54.0 } else { 12.0 };
-    let list_top = y + 64.0;
+    let list_top = y + 112.0;
     let list_bottom = y + h - alert_h - 4.0;
     let row_h = if compact { 25.0 } else { 27.0 };
     let avail = (list_bottom - list_top).max(0.0);
@@ -375,7 +497,11 @@ fn draw_log_card(app: &mut App, c: &mut Canvas, x: f32, y: f32, w: f32, h: f32, 
         let cy = list_top + avail / 2.0 - 20.0;
         badge(c, x + w / 2.0, cy, 38.0, DIM, Icon::Pulse);
         c.text(
-            "等待遥测事件…",
+            if app.logs.is_empty() {
+                "等待遥测事件…"
+            } else {
+                "当前筛选没有匹配日志"
+            },
             x + w / 2.0,
             cy + 29.0,
             12.2,
@@ -390,7 +516,7 @@ fn draw_log_card(app: &mut App, c: &mut Canvas, x: f32, y: f32, w: f32, h: f32, 
         let start = end.saturating_sub(cap_rows);
         let mut ry = list_top;
         for idx in start..end {
-            let entry = &app.logs[idx];
+            let entry = &app.logs[filtered[idx]];
             if idx % 2 == 1 {
                 c.fill_round(x + 14.0, ry - 2.0, w - 28.0, row_h, 6.0, rgb(16, 20, 24));
             }
@@ -422,19 +548,8 @@ fn draw_log_card(app: &mut App, c: &mut Canvas, x: f32, y: f32, w: f32, h: f32, 
             ry += row_h;
         }
         if start > 0 {
-            let hint = format!("上方还有 {start} 条历史记录，向上滚动查看");
-            let hw = c.measure(&hint, 9.2, false, SANS) + 20.0;
-            c.fill_round(x + w - 22.0 - hw, y + 58.0, hw, 20.0, 8.0, PANEL_2);
-            c.text(
-                &hint,
-                x + w - 32.0,
-                y + 61.0,
-                9.2,
-                MUTED,
-                false,
-                SANS,
-                RIGHT,
-            );
+            let hint = format!("上方还有 {start} 条历史记录");
+            c.text(&hint, x + w - 22.0, hdr_y, 9.2, MUTED, false, SANS, RIGHT);
         }
     }
     if let Some((msg, col, bg, ic)) = alert {

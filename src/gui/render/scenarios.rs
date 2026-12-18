@@ -65,13 +65,13 @@ fn draw_scenario_card(
     let active = scenario_active(app, sid);
     let hovered = app.hover == Some(hit);
     if active {
-        c.fill_round(x, y, w, h, 18.0, meta.deep);
+        c.fill_round(x, y, w, h, 8.0, meta.deep);
         c.stroke_round(
             x + 0.5,
             y + 0.5,
             w - 1.0,
             h - 1.0,
-            18.0,
+            8.0,
             a(meta.accent, 170),
             1.3,
         );
@@ -90,7 +90,7 @@ fn draw_scenario_card(
             y,
             w,
             h,
-            18.0,
+            8.0,
             if hovered { rgb(20, 25, 30) } else { PANEL },
         );
         c.stroke_round(
@@ -98,7 +98,7 @@ fn draw_scenario_card(
             y + 0.5,
             w - 1.0,
             h - 1.0,
-            18.0,
+            8.0,
             if hovered { a(meta.accent, 95) } else { BORDER },
             1.0,
         );
@@ -152,7 +152,7 @@ fn draw_scenario_card(
         0,
         9.8,
     );
-    if active {
+    if active && w >= 174.0 {
         let tag = "运行中";
         let tw = c.measure(tag, 9.8, true, SANS);
         dot(c, x + w - 22.0 - tw - 8.0, chip_y + 10.5, 3.0, meta.accent);
@@ -166,6 +166,8 @@ fn draw_scenario_card(
             SANS,
             RIGHT,
         );
+    } else if active {
+        dot(c, x + w - 22.0, chip_y + 10.5, 3.2, meta.accent);
     } else if hovered {
         c.text(
             "点击启用",
@@ -182,7 +184,7 @@ fn draw_scenario_card(
 }
 
 fn draw_detail_card(app: &mut App, c: &mut Canvas, x: f32, y: f32, w: f32, h: f32, compact: bool) {
-    card(c, x, y, w, h, 20.0);
+    card(c, x, y, w, h, 8.0);
     let s = &app.snap;
     let active = effective_scenario(s);
     let sel = active.unwrap_or(ScenarioId::Balanced);
@@ -376,7 +378,7 @@ fn draw_detail_card(app: &mut App, c: &mut Canvas, x: f32, y: f32, w: f32, h: f3
                 &line,
                 cx + 24.0,
                 rows_y + 31.0,
-                12.0,
+                if compact { 10.4 } else { 12.0 },
                 TEXT,
                 true,
                 SANS,
@@ -466,7 +468,7 @@ fn draw_automation_card(
     h: f32,
     compact: bool,
 ) {
-    card(c, x, y, w, h, 20.0);
+    card(c, x, y, w, h, 8.0);
     c.text(
         "自动托管策略",
         x + 22.0,
@@ -569,17 +571,24 @@ fn draw_automation_card(
             );
         }
     }
-    let hovered = app.hover == Some(Hit::Restore);
+    let rollback_available = app.snap.rollback_available;
+    let hovered = rollback_available && app.hover == Some(Hit::Restore);
     button(
         c,
         x + 22.0,
         btn_y,
         w - 44.0,
         btn_h,
-        "恢复接管前状态（回滚）",
+        if rollback_available {
+            "恢复接管前状态（回滚）"
+        } else {
+            "尚未接管硬件 · 无需回滚"
+        },
         ButtonKind::Secondary,
         hovered,
-        true,
+        rollback_available,
     );
-    app.region(x + 22.0, btn_y, w - 44.0, btn_h, Hit::Restore);
+    if rollback_available {
+        app.region(x + 22.0, btn_y, w - 44.0, btn_h, Hit::Restore);
+    }
 }

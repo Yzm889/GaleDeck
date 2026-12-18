@@ -5,26 +5,26 @@ use crate::domain::*;
 
 // Graphite surfaces, cool-neutral type, and one restrained steel-blue accent.
 // Warm amber and muted red are reserved for state and safety; never decoration.
-pub const BG: u32 = rgb(14, 17, 20);
-pub const SIDEBAR: u32 = rgb(18, 22, 26);
-pub const PANEL: u32 = rgb(24, 29, 34);
-pub const PANEL_2: u32 = rgb(32, 38, 45);
-pub const INSET: u32 = rgb(18, 22, 27);
-pub const BORDER: u32 = rgb(42, 50, 58);
-pub const BORDER_2: u32 = rgb(58, 68, 79);
-pub const TEXT: u32 = rgb(230, 235, 240);
-pub const TEXT_2: u32 = rgb(194, 203, 213);
-pub const MUTED: u32 = rgb(139, 151, 164);
-pub const DIM: u32 = rgb(96, 109, 122);
-pub const LIME: u32 = rgb(103, 157, 190);
-pub const LIME_2: u32 = rgb(79, 127, 157);
-pub const LIME_INK: u32 = rgb(10, 16, 22);
-pub const CYAN: u32 = rgb(125, 160, 172);
-pub const ORANGE: u32 = rgb(201, 158, 100);
-pub const RED: u32 = rgb(214, 119, 122);
-pub const BLUE: u32 = rgb(103, 157, 190);
-pub const YELLOW: u32 = rgb(198, 174, 120);
-pub const VIOLET: u32 = rgb(152, 163, 176);
+pub const BG: u32 = rgb(12, 16, 20);
+pub const SIDEBAR: u32 = rgb(16, 21, 26);
+pub const PANEL: u32 = rgb(23, 29, 35);
+pub const PANEL_2: u32 = rgb(31, 39, 46);
+pub const INSET: u32 = rgb(16, 22, 27);
+pub const BORDER: u32 = rgb(43, 53, 62);
+pub const BORDER_2: u32 = rgb(64, 77, 88);
+pub const TEXT: u32 = rgb(238, 243, 246);
+pub const TEXT_2: u32 = rgb(201, 212, 220);
+pub const MUTED: u32 = rgb(153, 167, 178);
+pub const DIM: u32 = rgb(117, 133, 146);
+pub const LIME: u32 = rgb(112, 198, 207);
+pub const LIME_2: u32 = rgb(79, 151, 163);
+pub const LIME_INK: u32 = rgb(8, 22, 26);
+pub const CYAN: u32 = rgb(139, 174, 201);
+pub const ORANGE: u32 = rgb(224, 174, 105);
+pub const RED: u32 = rgb(232, 130, 135);
+pub const BLUE: u32 = rgb(112, 198, 207);
+pub const YELLOW: u32 = rgb(211, 184, 123);
+pub const VIOLET: u32 = rgb(166, 174, 192);
 
 pub const SANS: FontKind = FontKind::Sans;
 pub const NUM: FontKind = FontKind::Num;
@@ -255,6 +255,21 @@ pub fn card(c: &mut Canvas, x: f32, y: f32, w: f32, h: f32, r: f32) {
     c.stroke_round(x + 0.5, y + 0.5, w - 1.0, h - 1.0, r, BORDER, 1.0);
 }
 
+pub fn section_heading(c: &mut Canvas, x: f32, y: f32, title: &str, subtitle: &str) {
+    c.text(title, x, y, 17.5, TEXT, true, SANS, LEFT);
+    if !subtitle.is_empty() {
+        c.text(subtitle, x, y + 27.0, 11.8, MUTED, false, SANS, LEFT);
+    }
+}
+
+pub fn divider(c: &mut Canvas, x: f32, y: f32, w: f32) {
+    c.fill_rect(x, y, w, 1.0, a(BORDER, 125));
+}
+
+pub fn metric_label(c: &mut Canvas, x: f32, y: f32, label: &str) {
+    c.text(label, x, y, 11.0, MUTED, false, SANS, LEFT);
+}
+
 pub fn card_title(c: &mut Canvas, x: f32, y: f32, title: &str, subtitle: &str) {
     c.text(title, x, y, 17.0, TEXT, true, SANS, LEFT);
     if !subtitle.is_empty() {
@@ -347,6 +362,7 @@ pub fn button(
     enabled: bool,
 ) {
     let r = (h * 0.32).min(6.0);
+    let hovered = hovered && enabled;
     match kind {
         ButtonKind::Primary => {
             let col = if enabled {
@@ -356,7 +372,7 @@ pub fn button(
                     LIME
                 }
             } else {
-                rgb(64, 79, 92)
+                PANEL_2
             };
             c.fill_round(x, y, w, h, r, col);
             c.text(
@@ -364,7 +380,7 @@ pub fn button(
                 x + w / 2.0,
                 y + (h - 17.0) / 2.0 - 1.0,
                 13.5,
-                LIME_INK,
+                if enabled { LIME_INK } else { DIM },
                 true,
                 SANS,
                 CENTER,
@@ -387,7 +403,7 @@ pub fn button(
                 x + w / 2.0,
                 y + (h - 17.0) / 2.0 - 1.0,
                 13.0,
-                TEXT,
+                if enabled { TEXT } else { DIM },
                 true,
                 SANS,
                 CENTER,
@@ -428,7 +444,7 @@ pub fn button(
                 x + w / 2.0,
                 y + (h - 17.0) / 2.0 - 1.0,
                 12.5,
-                TEXT_2,
+                if enabled { TEXT_2 } else { DIM },
                 false,
                 SANS,
                 CENTER,

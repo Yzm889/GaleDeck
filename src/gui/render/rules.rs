@@ -56,7 +56,7 @@ fn draw_automation(
     h: f32,
     compact: bool,
 ) {
-    card(c, x, y, w, h, 20.0);
+    card(c, x, y, w, h, 8.0);
     c.text(
         "自动托管与游戏名单",
         x + 24.0,
@@ -310,7 +310,9 @@ fn draw_automation(
         app.hover == Some(Hit::GameAdd),
         can_add,
     );
-    app.region(add_x, input_y, add_w, 34.0, Hit::GameAdd);
+    if can_add {
+        app.region(add_x, input_y, add_w, 34.0, Hit::GameAdd);
+    }
 
     let list_y = input_y + 44.0;
     let col_gap = 10.0;
@@ -414,7 +416,9 @@ fn draw_automation(
             prev_on && app.hover == Some(Hit::GamePrev),
             prev_on,
         );
-        app.region(px, py, 63.0, 27.0, Hit::GamePrev);
+        if prev_on {
+            app.region(px, py, 63.0, 27.0, Hit::GamePrev);
+        }
         c.text(
             &format!("{} / {}", page + 1, page_count),
             px + 86.0,
@@ -436,12 +440,14 @@ fn draw_automation(
             next_on && app.hover == Some(Hit::GameNext),
             next_on,
         );
-        app.region(px + 111.0, py, 63.0, 27.0, Hit::GameNext);
+        if next_on {
+            app.region(px + 111.0, py, 63.0, 27.0, Hit::GameNext);
+        }
     }
 }
 
 fn draw_presets_card(app: &mut App, c: &mut Canvas, x: f32, y: f32, w: f32, h: f32) {
-    card(c, x, y, w, h, 20.0);
+    card(c, x, y, w, h, 8.0);
     c.text(
         "可移植预设",
         x + 24.0,
@@ -558,7 +564,7 @@ fn draw_residency_card(
     w: f32,
     h: f32,
 ) {
-    card(c, x, y, w, h, 20.0);
+    card(c, x, y, w, h, 8.0);
     c.text(
         "窗口与常驻",
         x + 24.0,
@@ -608,8 +614,9 @@ fn draw_residency_card(
         SANS,
         LEFT,
     );
+    let tray_desc = fit_text(c, "继续保活与自动托管；托盘右键可彻底退出", 9.6, w - 150.0);
     c.text(
-        "继续保活与自动托管；托盘右键可彻底退出",
+        &tray_desc,
         x + 62.0,
         ry1 + 3.0,
         9.6,
@@ -635,8 +642,9 @@ fn draw_residency_card(
         SANS,
         LEFT,
     );
+    let log_desc = fit_text(c, "按秒追加温度、转速与系统负载，便于复盘", 9.6, w - 150.0);
     c.text(
-        "按秒追加温度、转速与系统负载，便于复盘",
+        &log_desc,
         x + 62.0,
         ry2 + 3.0,
         9.6,

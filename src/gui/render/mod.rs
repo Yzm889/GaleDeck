@@ -33,12 +33,13 @@ impl App {
         self.regions.clear();
         self.curve_plot = None;
         self.draw_sidebar(c);
+        self.draw_topbar(c);
         let top = TITLE_H + 24.0;
         let area = Area {
             x: SIDEBAR_W + 32.0,
             y: top,
-            w: (self.canvas_w as f32 - SIDEBAR_W - 64.0).max(860.0),
-            h: (self.canvas_h as f32 - top - 24.0).max(560.0),
+            w: (self.canvas_w as f32 - SIDEBAR_W - 64.0).max(1.0),
+            h: (self.canvas_h as f32 - top - 24.0).max(1.0),
         };
         match self.page {
             Page::Dashboard => dashboard::render(self, c, area),
@@ -50,6 +51,96 @@ impl App {
         }
         self.draw_window_controls(c);
         self.draw_toast(c);
+    }
+
+    /// Global device / session status. The caption stays useful without adding
+    /// another row to every individual page.
+    fn draw_topbar(&mut self, c: &mut Canvas) {
+        let w = self.canvas_w as f32;
+        let left = SIDEBAR_W + 28.0;
+        c.fill_rect(SIDEBAR_W, TITLE_H - 1.0, w - SIDEBAR_W, 1.0, a(BORDER, 110));
+
+        let model = short_model(&self.snap.caps);
+        c.text(&model, left, 12.0, 12.5, TEXT_2, true, SANS, LEFT);
+        c.text(
+            &format!("BIOS {}  ·  本地控制", trim_bios(&self.snap.caps.bios)),
+            left,
+            33.0,
+            9.8,
+            DIM,
+            false,
+            SANS,
+            LEFT,
+        );
+
+        let controls_start = w - 150.0;
+        let refresh_x = controls_start - 52.0;
+        let refresh_hover = self.hover == Some(Hit::Refresh);
+        c.fill_round(
+            refresh_x,
+            14.0,
+            34.0,
+            34.0,
+            7.0,
+            if refresh_hover { PANEL_2 } else { SIDEBAR },
+        );
+        c.stroke_round(
+            refresh_x + 0.5,
+            14.5,
+            33.0,
+            33.0,
+            7.0,
+            if refresh_hover { a(LIME, 150) } else { BORDER },
+            1.0,
+        );
+        icon(
+            c,
+            refresh_x + 17.0,
+            31.0,
+            8.0,
+            if refresh_hover { LIME } else { MUTED },
+            Icon::Refresh,
+        );
+        self.region(refresh_x, 14.0, 34.0, 34.0, Hit::Refresh);
+
+        let active = effective_scenario(&self.snap);
+        let mode = active
+            .map(|id| id.name().to_string())
+            .unwrap_or_else(|| "固件自管".into());
+        let mode_w = c.measure(&mode, 10.8, true, SANS) + 38.0;
+        let mode_x = refresh_x - 14.0 - mode_w;
+        c.fill_round(mode_x, 16.0, mode_w, 30.0, 6.0, a(LIME, 18));
+        c.stroke_round(
+            mode_x + 0.5,
+            16.5,
+            mode_w - 1.0,
+            29.0,
+            6.0,
+            a(LIME, 80),
+            1.0,
+        );
+        dot(c, mode_x + 14.0, 31.0, 3.0, LIME);
+        c.text(&mode, mode_x + 25.0, 22.0, 10.8, LIME, true, SANS, LEFT);
+
+        let power = if self.snap.system.on_ac {
+            "AC 已接电"
+        } else {
+            "DC 电池"
+        };
+        c.text(power, mode_x - 22.0, 23.0, 10.5, TEXT_2, false, SANS, RIGHT);
+        let power_w = c.measure(power, 10.5, false, SANS);
+        icon(
+            c,
+            mode_x - 22.0 - power_w - 16.0,
+            31.0,
+            7.0,
+            if self.snap.system.on_ac { LIME } else { CYAN },
+            if self.snap.system.on_ac {
+                Icon::Plug
+            } else {
+                Icon::Battery
+            },
+        );
     }
 
     /// Native-looking caption buttons for the custom frameless window. Their
@@ -117,15 +208,7 @@ impl App {
         // Brand mark: a solid machined tile, not a glowing gradient.
         let bx = 26.0;
         let by = 30.0;
-        c.fill_round_diag(
-            bx,
-            by,
-            38.0,
-            38.0,
-            11.0,
-            rgb(121, 167, 195),
-            rgb(74, 121, 151),
-        );
+        c.fill_round_diag(bx, by, 38.0, 38.0, 11.0, LIME, LIME_2);
         icon(c, bx + 19.0, by + 19.0, 10.5, LIME_INK, Icon::Fan);
         c.text(
             "GaleDeck",
@@ -348,7 +431,7 @@ impl App {
             label,
             x + 50.0,
             y + 7.0,
-            13.5,
+            14.0,
             if active {
                 TEXT
             } else if hovered {
@@ -570,8 +653,8 @@ pub fn page_header(
     compact: bool,
 ) -> f32 {
     let y = area.y;
-    c.text(title, area.x, y - 2.0, 28.0, TEXT, true, SANS, LEFT);
-    c.text(subtitle, area.x, y + 38.0, 12.5, MUTED, false, SANS, LEFT);
+    c.text(title, area.x, y - 3.0, 29.0, TEXT, true, SANS, LEFT);
+    c.text(subtitle, area.x, y + 38.0, 12.2, MUTED, false, SANS, LEFT);
     let hh = if compact { 58.0 } else { 68.0 };
     let _ = app;
     hh

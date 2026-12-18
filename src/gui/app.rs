@@ -105,6 +105,7 @@ impl SliderId {
 pub enum Hit {
     Nav(Page),
     ChartTab(u8),
+    LogFilter(u8),
     Scenario(ScenarioId),
     FanMode(FanMode),
     CurvePreset(u8),
@@ -166,6 +167,46 @@ pub fn clock_from_ms(ms: u64) -> String {
     format!("{:02}:{:02}:{:02}", day / 3600, (day % 3600) / 60, day % 60)
 }
 
+pub(crate) fn log_matches_filter(filter: u8, level: LogLevel) -> bool {
+    match filter {
+        1 => level == LogLevel::Action,
+        2 => level == LogLevel::Warn,
+        3 => level == LogLevel::Error,
+        _ => true,
+    }
+}
+
+#[cfg(test)]
+mod log_filter_tests {
+    use super::log_matches_filter;
+    use crate::domain::LogLevel;
+
+    #[test]
+    fn each_filter_selects_only_its_named_level() {
+        assert!(log_matches_filter(1, LogLevel::Action));
+        assert!(!log_matches_filter(1, LogLevel::Info));
+        assert!(log_matches_filter(2, LogLevel::Warn));
+        assert!(!log_matches_filter(2, LogLevel::Error));
+        assert!(log_matches_filter(3, LogLevel::Error));
+        assert!(!log_matches_filter(3, LogLevel::Good));
+    }
+
+    #[test]
+    fn all_and_unknown_filters_keep_the_complete_log() {
+        for filter in [0, 4, u8::MAX] {
+            for level in [
+                LogLevel::Info,
+                LogLevel::Good,
+                LogLevel::Warn,
+                LogLevel::Error,
+                LogLevel::Action,
+            ] {
+                assert!(log_matches_filter(filter, level));
+            }
+        }
+    }
+}
+
 pub struct App {
     pub(crate) hwnd: HWND,
     pub(crate) worker: WorkerHandle,
@@ -199,6 +240,7 @@ pub struct App {
     pub(crate) gpu_dirty: bool,
     pub(crate) gpu_ignore_until: Option<Instant>,
     pub(crate) chart_tab: u8,
+    pub(crate) log_filter: u8,
     pub(crate) log_scroll: usize,
     pub(crate) action_sent: bool,
     pub(crate) demo_seeded: bool,
@@ -263,6 +305,7 @@ impl App {
             gpu_dirty: false,
             gpu_ignore_until: None,
             chart_tab: 0,
+            log_filter: 0,
             log_scroll: 0,
             action_sent: false,
             demo_seeded: false,
@@ -690,6 +733,11 @@ impl App {
                 self.chart_tab = i;
                 self.invalidate();
             }
+            Hit::LogFilter(i) => {
+                self.log_filter = i;
+                self.log_scroll = 0;
+                self.invalidate();
+            }
             Hit::Scenario(id) => {
                 self.send(Command::SetScenario(id));
             }
@@ -715,6 +763,10 @@ impl App {
                 self.send(Command::SetFanMode(FanMode::Adaptive));
             }
             Hit::Slider(id) => {
+                if matches!(id, SliderId::GpuCore | SliderId::GpuMem) && !self.snap.gpu.supported {
+                    self.toast("当前设备不支持 NVIDIA 驱动调频", LogLevel::Warn);
+                    return;
+                }
                 self.drag = Some(id);
                 self.drag_range = if let SliderId::Curve(_) = id {
                     if let Some((px, _, pw, _)) = self.curve_plot {
@@ -770,6 +822,7 @@ impl App {
             Hit::ClearLogs => {
                 self.logs.clear();
                 self.log_scroll = 0;
+                self.toast("已清空当前日志视图", LogLevel::Info);
                 self.invalidate();
             }
             Hit::AutoMain => {
@@ -832,6 +885,10 @@ impl App {
                 self.invalidate();
             }
             Hit::ToggleGpu => {
+                if !self.snap.gpu.supported {
+                    self.toast("当前设备不支持 NVIDIA 驱动调频", LogLevel::Warn);
+                    return;
+                }
                 let enable = !self.snap.gpu.enabled;
                 self.gpu_dirty = false;
                 self.gpu_ignore_until = Some(Instant::now() + Duration::from_millis(1400));
@@ -842,6 +899,10 @@ impl App {
                 });
             }
             Hit::ApplyGpu => {
+                if !self.snap.gpu.supported {
+                    self.toast("当前设备不支持 NVIDIA 驱动调频", LogLevel::Warn);
+                    return;
+                }
                 self.gpu_dirty = false;
                 self.gpu_ignore_until = Some(Instant::now() + Duration::from_millis(1800));
                 self.send(Command::ApplyGpuTuning {
@@ -851,6 +912,9 @@ impl App {
                 });
             }
             Hit::ResetGpu => {
+                if !self.snap.gpu.supported {
+                    return;
+                }
                 self.gpu_draft_core = self.snap.gpu.requested.core_mhz;
                 self.gpu_draft_mem = self.snap.gpu.requested.mem_mhz;
                 self.gpu_dirty = false;
@@ -1052,8 +1116,13 @@ impl App {
 
     fn on_wheel(&mut self, delta: i16) {
         if self.page == Page::Diagnostics {
+            let filtered_len = self
+                .logs
+                .iter()
+                .filter(|entry| log_matches_filter(self.log_filter, entry.level))
+                .count();
             if delta < 0 {
-                self.log_scroll = (self.log_scroll + 1).min(self.logs.len().saturating_sub(1));
+                self.log_scroll = (self.log_scroll + 1).min(filtered_len.saturating_sub(1));
             } else if delta > 0 {
                 self.log_scroll = self.log_scroll.saturating_sub(1);
             }
@@ -1179,10 +1248,22 @@ impl App {
                 Some(LRESULT(0))
             }
             WM_KEYDOWN => {
-                match wparam.0 as u32 {
-                    0x74 => {
-                        self.send(Command::Refresh);
+                let key = wparam.0 as u32;
+                if self.game_editing {
+                    match key {
+                        0x74 => self.send(Command::Refresh),
+                        0x1B => {
+                            self.game_editing = false;
+                            self.invalidate();
+                        }
+                        // Let WM_CHAR handle digits, backspace and Enter. Global
+                        // number shortcuts must never steal game process names.
+                        _ => return None,
                     }
+                    return Some(LRESULT(0));
+                }
+                match key {
+                    0x74 => self.send(Command::Refresh),
                     0x31 => self.page = Page::Dashboard,
                     0x32 => self.page = Page::Cooling,
                     0x33 => self.page = Page::Scenarios,
@@ -1192,7 +1273,6 @@ impl App {
                     0x1B => {
                         self.drag = None;
                         self.hover = None;
-                        self.game_editing = false;
                     }
                     _ => {}
                 }
@@ -1312,7 +1392,7 @@ impl App {
             let cy = sy - rc.top;
             let title_h = (58.0 * self.scale).round() as i32;
             let left_reserved = (250.0 * self.scale).round() as i32;
-            let right_reserved = (150.0 * self.scale).round() as i32;
+            let right_reserved = (220.0 * self.scale).round() as i32;
             if cy < title_h
                 && cx > left_reserved
                 && cx < rc.right - rc.left - right_reserved
@@ -1700,8 +1780,12 @@ pub fn run(args: GuiArgs) -> Result<(), String> {
         };
         let mut app = Box::from_raw(raw);
         app.hwnd = hwnd;
-        let _ = ShowWindow(hwnd, SW_SHOW);
-        let _ = UpdateWindow(hwnd);
+        // Screenshot mode is deliberately hidden: documentation and automated
+        // visual checks must never steal focus or rearrange the user's desktop.
+        if args.screenshot.is_none() {
+            let _ = ShowWindow(hwnd, SW_SHOW);
+            let _ = UpdateWindow(hwnd);
+        }
         if !app.args.simulate {
             app.tray_add();
         }
