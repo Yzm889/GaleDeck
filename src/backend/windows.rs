@@ -717,8 +717,39 @@ fn poll_nvidia_smi() -> Option<GpuStats> {
     })
 }
 
+fn fallback_caps(error: &str) -> DeviceCapabilities {
+    let product = reg_bios_string(w!("SystemProductName")).unwrap_or_default();
+    let model = if product.is_empty() {
+        std::env::var("GALEDECK_MODEL").unwrap_or_else(|_| "Dell G 系列".into())
+    } else {
+        product
+    };
+    let manufacturer =
+        reg_bios_string(w!("SystemManufacturer")).unwrap_or_else(|_| "Dell Inc.".into());
+    let bios = reg_bios_string(w!("BIOSVersion")).unwrap_or_default();
+    DeviceCapabilities {
+        vendor: manufacturer,
+        model,
+        bios,
+        backend: "Windows 原生（固件热控不可用）".into(),
+        admin: is_elevated(),
+        thermal_api: false,
+        power_api: true,
+        fans: Vec::new(),
+        sensors: Vec::new(),
+        profiles: Vec::new(),
+        balanced_profile: BALANCED_PROFILE,
+        gmode_profile: None,
+        power_read_error: None,
+        notes: vec![
+            format!("固件热控接口不可用：{error}"),
+            "风扇与热策略控制已禁用；Windows 电源与 GPU 调校仍可使用".into(),
+        ],
+    }
+}
+
 pub struct RealBackend {
-    awcc: WmiAwcc,
+    awcc: Result<WmiAwcc, String>,
     caps_model: String,
     last_cpu: Option<(u64, u64, u64)>,
     last_gpu: Option<GpuStats>,
@@ -733,10 +764,9 @@ pub struct RealBackend {
 unsafe impl Send for RealBackend {}
 
 impl RealBackend {
-    pub fn new() -> Result<Self, String> {
-        let awcc = WmiAwcc::connect()?;
+    fn new_with_awcc(awcc: Result<WmiAwcc, String>) -> Self {
         let model = std::env::var("GALEDECK_MODEL").unwrap_or_else(|_| "Dell G 系列".into());
-        Ok(Self {
+        Self {
             awcc,
             caps_model: model,
             last_cpu: None,
@@ -745,13 +775,39 @@ impl RealBackend {
             gpu_available: true,
             power_cache: read_power(),
             nvml: Nvml::open(),
-        })
+        }
+    }
+
+    pub fn new() -> Result<Self, String> {
+        // A missing or denied Dell ACPI-WMI thermal interface must not make the
+        // whole application unusable: Windows power and NVIDIA tuning remain
+        // independent capabilities and are still available in degraded mode.
+        Ok(Self::new_with_awcc(WmiAwcc::connect()))
+    }
+
+    fn awcc_mut(&mut self) -> Result<&mut WmiAwcc, String> {
+        match &mut self.awcc {
+            Ok(awcc) => Ok(awcc),
+            Err(error) => Err(format!("固件热控接口不可用：{error}")),
+        }
     }
 }
 
 impl Backend for RealBackend {
     fn probe(&mut self) -> Result<DeviceCapabilities, String> {
-        let mut caps = self.awcc.probe()?;
+        let result = match &mut self.awcc {
+            Ok(awcc) => awcc.probe(),
+            Err(error) => Err(error.clone()),
+        };
+        let mut caps = match result {
+            Ok(caps) => caps,
+            Err(error) => {
+                if self.awcc.is_ok() {
+                    self.awcc = Err(error.clone());
+                }
+                fallback_caps(&error)
+            }
+        };
         caps.model = self.caps_model.clone();
         caps.power_read_error = self.power_cache.as_ref().err().cloned();
         caps.power_api = self.power_cache.is_ok();
@@ -759,12 +815,12 @@ impl Backend for RealBackend {
     }
 
     fn read_thermal(&mut self) -> Result<ThermalReading, String> {
-        self.awcc.read()
+        self.awcc_mut()?.read()
     }
 
     fn set_profile(&mut self, profile_id: u32) -> Result<(), String> {
         let arg = 0x01 | (profile_id << 8);
-        let ret = self.awcc.call_raw("Thermal_Control", arg)?;
+        let ret = self.awcc_mut()?.call_raw("Thermal_Control", arg)?;
         if ret == 0 {
             Ok(())
         } else {
@@ -780,7 +836,7 @@ impl Backend for RealBackend {
         }
         let percent = percent.min(100) as u32;
         let arg = 0x02 | ((fan_id as u32) << 8) | (percent << 16);
-        let ret = self.awcc.call_raw("Thermal_Control", arg)?;
+        let ret = self.awcc_mut()?.call_raw("Thermal_Control", arg)?;
         if ret == 0 {
             Ok(())
         } else {
@@ -873,5 +929,40 @@ impl Backend for RealBackend {
         }
         out.gpu = self.last_gpu.clone();
         out
+    }
+}
+
+#[cfg(test)]
+mod degraded_backend_tests {
+    use super::*;
+
+    #[test]
+    fn missing_awcc_starts_degraded_instead_of_failing_backend() {
+        let mut backend = RealBackend::new_with_awcc(Err("invoke: Access denied".into()));
+        let caps = backend.probe().expect("degraded probe must still succeed");
+        assert!(!caps.thermal_api);
+        assert!(caps.fans.is_empty());
+        assert!(caps.sensors.is_empty());
+        assert!(caps.profiles.is_empty());
+        assert!(caps.backend.contains("固件热控不可用"));
+        assert!(caps.notes.iter().any(|n| n.contains("Access denied")));
+
+        let thermal_err = backend.read_thermal().unwrap_err();
+        assert!(thermal_err.contains("固件热控接口不可用"));
+        let profile_err = backend.set_profile(BALANCED_PROFILE).unwrap_err();
+        assert!(profile_err.contains("固件热控接口不可用"));
+        let fan_err = backend.set_fan_percent(50, 60).unwrap_err();
+        assert!(fan_err.contains("固件热控接口不可用"));
+    }
+
+    #[test]
+    fn degraded_mode_keeps_independent_windows_capabilities_alive() {
+        let mut backend = RealBackend::new_with_awcc(Err("AWCC WMI 桥接进程已退出".into()));
+        let caps = backend.probe().expect("degraded probe must still succeed");
+        // Power and GPU paths must remain callable without the Dell thermal interface.
+        assert_eq!(caps.power_api, backend.power_cache.is_ok());
+        assert_eq!(backend.read_power().is_ok(), backend.power_cache.is_ok());
+        let _ = backend.read_gpu_offsets();
+        let _ = backend.sample_system();
     }
 }

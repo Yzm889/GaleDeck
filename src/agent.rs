@@ -576,7 +576,7 @@ impl Agent {
             Command::Refresh => match self.backend.probe() {
                 Ok(caps) => {
                     self.caps = caps;
-                    self.log(LogLevel::Good, "已重新探测 AWCC 能力与电源接口");
+                    self.log(LogLevel::Good, "已重新探测热控能力与电源接口");
                 }
                 Err(e) => self.log(LogLevel::Error, format!("重新探测失败：{e}")),
             },
@@ -1458,18 +1458,21 @@ impl Agent {
             }
         }
         self.last_system = self.backend.sample_system();
+        // Windows power policy is independent from the Dell thermal interface:
+        // keep refreshing it even when fan/thermal telemetry is unavailable.
+        match self.backend.read_power() {
+            Ok(p) => {
+                self.power = p;
+                self.power_ok = true;
+                self.caps.power_read_error = None;
+            }
+            Err(e) => {
+                self.power_ok = false;
+                self.caps.power_read_error = Some(e);
+            }
+        }
         self.observe_fan_feedback(Instant::now());
         if self.telem_ok {
-            match self.backend.read_power() {
-                Ok(p) => {
-                    self.power = p;
-                    self.power_ok = true;
-                }
-                Err(e) => {
-                    self.power_ok = false;
-                    self.caps.power_read_error = Some(e);
-                }
-            }
             self.run_automation();
             self.run_fan_policy();
             self.record_history();
@@ -1489,7 +1492,7 @@ impl Agent {
             // A failed first sample is worth surfacing once per transition.
             if self.seq == 1 {
                 if let Some(e) = &self.last_error {
-                    self.log(LogLevel::Error, format!("AWCC 遥测读取失败：{e}"));
+                    self.log(LogLevel::Error, format!("热控遥测读取失败：{e}"));
                 }
             }
         }
@@ -2536,5 +2539,56 @@ mod tests {
         assert!(!a.gpu.applied);
         assert_eq!(a.power.boost_ac, 2);
         assert!(smart_targets[0].1 >= 30);
+    }
+
+    #[test]
+    fn degraded_backend_starts_and_keeps_power_and_gpu_control_independent() {
+        let paths = temp_paths("degraded");
+        let (tx, rx) = mpsc::channel();
+        let mut agent = Agent::new(
+            Box::new(MockBackend::degraded()),
+            Config::default(),
+            paths,
+            tx,
+        )
+        .expect("degraded backend must still start");
+        assert!(!agent.caps.thermal_api);
+        assert!(agent.caps.fans.is_empty());
+        assert!(agent
+            .caps
+            .notes
+            .iter()
+            .any(|n| n.contains("固件热控接口不可用")));
+
+        agent.tick();
+        assert!(!agent.telem_ok);
+        assert!(
+            agent.power_ok,
+            "Windows power must remain readable without a thermal interface"
+        );
+        assert!(agent
+            .last_error
+            .as_deref()
+            .unwrap_or("")
+            .contains("固件热控接口不可用"));
+
+        let mut wanted = agent.power.clone();
+        wanted.boost_ac = if wanted.boost_ac == 5 { 4 } else { 5 };
+        agent.handle(Command::ApplyPower(wanted.clone()));
+        assert!(agent.power_ok);
+        assert_eq!(agent.power.boost_ac, wanted.boost_ac);
+
+        agent.handle(Command::ApplyGpuTuning {
+            enabled: true,
+            core_mhz: 90,
+            mem_mhz: 200,
+        });
+        assert_eq!(agent.gpu.requested.core_mhz, 90);
+        assert_eq!(agent.gpu.requested.mem_mhz, 200);
+
+        let events: Vec<Event> = rx.try_iter().collect();
+        assert!(events
+            .iter()
+            .any(|e| matches!(e, Event::Snapshot(s) if !s.telemetry_ok)));
     }
 }

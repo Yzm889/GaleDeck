@@ -20,7 +20,7 @@ GaleDeck · 游匣性能中枢
                   [--width 1440 --height 900] [--data-dir DIR]
                   [--screenshot PNG --exit-after-ms MS --demo-action NAME --demo-history N]
   galedeck status [--json]                 查看设备、温度、风扇、场景与电源状态
-  galedeck doctor                          逐项自检固件接口、权限与遥测
+  galedeck doctor [--json]                 逐项自检固件接口、权限与遥测
   galedeck scenario <quiet|balanced|gmode|smart|manual>   静音 / 正常 / G / 智能 / 手动
   galedeck fan firmware
   galedeck fan curve [--preset quiet|balanced|performance] [--duties a,b,c,d,e,f]  智能闭环
@@ -909,6 +909,35 @@ fn cmd_doctor(args: &[String]) -> Result<(), String> {
     let session = Session::open(&opts)?;
     let s = &session.snap;
     let c = &s.caps;
+    if opts.json {
+        let json_text = |value: Option<&str>| {
+            value
+                .map(|x| format!("\"{}\"", json_escape(x)))
+                .unwrap_or_else(|| "null".into())
+        };
+        println!(
+            "{{\"device\":{{\"vendor\":\"{}\",\"model\":\"{}\",\"bios\":\"{}\",\"backend\":\"{}\",\"admin\":{}}},\"capabilities\":{{\"thermal\":{{\"available\":{},\"profile_control\":{},\"fan_control\":{},\"fan_count\":{},\"reason\":{}}},\"power\":{{\"available\":{},\"reason\":{}}},\"gpu_tuning\":{{\"available\":{},\"reason\":{}}},\"telemetry\":{{\"available\":{},\"reason\":{}}}}},\"rollback_available\":{},\"error\":{}}}",
+            json_escape(&c.vendor),
+            json_escape(&c.model),
+            json_escape(&c.bios),
+            json_escape(&c.backend),
+            c.admin,
+            c.thermal_api,
+            !c.profiles.is_empty(),
+            !c.fans.is_empty(),
+            c.fans.len(),
+            json_text(c.notes.first().map(String::as_str)),
+            c.power_api,
+            json_text(c.power_read_error.as_deref()),
+            s.gpu.supported,
+            json_text(s.gpu.error.as_deref()),
+            s.telemetry_ok,
+            json_text(s.error.as_deref()),
+            s.rollback_available,
+            json_text(s.error.as_deref()),
+        );
+        return Ok(());
+    }
     println!("GaleDeck 诊断报告");
     print_status(s);
     println!("\n自检项");

@@ -16,6 +16,10 @@ pub struct MockBackend {
     gpu_offsets: GpuOffsets,
     pub on_ac: bool,
     pub foreground_game: Option<String>,
+    /// Simulates a machine where the Dell ACPI-WMI thermal interface is missing
+    /// or denied: thermal/fan control is unavailable while power and GPU
+    /// tuning remain functional.
+    pub thermal_available: bool,
 }
 
 impl MockBackend {
@@ -31,50 +35,85 @@ impl MockBackend {
             gpu_offsets: GpuOffsets::default(),
             on_ac: true,
             foreground_game: None,
+            thermal_available: true,
+        }
+    }
+
+    pub fn degraded() -> Self {
+        let mut backend = Self::new();
+        backend.thermal_available = false;
+        backend
+    }
+
+    fn thermal_unavailable(&self) -> Result<(), String> {
+        if self.thermal_available {
+            Ok(())
+        } else {
+            Err("固件热控接口不可用：模拟缺少 AWCC WMI 接口".into())
         }
     }
 
     fn caps(&self) -> DeviceCapabilities {
+        let (fans, sensors, profiles) = if self.thermal_available {
+            (
+                vec![
+                    FanInfo {
+                        id: 50,
+                        label: "CPU 风扇".into(),
+                        sensor_temp_id: Some(257),
+                        max_rpm: Some(4800),
+                    },
+                    FanInfo {
+                        id: 51,
+                        label: "GPU 风扇".into(),
+                        sensor_temp_id: Some(262),
+                        max_rpm: Some(4800),
+                    },
+                ],
+                vec![
+                    SensorInfo {
+                        id: 257,
+                        label: "CPU 封装".into(),
+                    },
+                    SensorInfo {
+                        id: 262,
+                        label: "GPU 核心".into(),
+                    },
+                ],
+                [0xA0u32, 0xA1, 0xA5, 0xA3, 0xAB]
+                    .into_iter()
+                    .map(ProfileInfo::from_id)
+                    .collect(),
+            )
+        } else {
+            (Vec::new(), Vec::new(), Vec::new())
+        };
         DeviceCapabilities {
             vendor: "Dell Inc.".into(),
             model: "G15 5520".into(),
             bios: "1.44.0".into(),
-            backend: "GaleDeck 模拟引擎".into(),
+            backend: if self.thermal_available {
+                "GaleDeck 模拟引擎".into()
+            } else {
+                "GaleDeck 模拟引擎（固件热控不可用）".into()
+            },
             admin: true,
-            thermal_api: true,
+            thermal_api: self.thermal_available,
             power_api: true,
-            fans: vec![
-                FanInfo {
-                    id: 50,
-                    label: "CPU 风扇".into(),
-                    sensor_temp_id: Some(257),
-                    max_rpm: Some(4800),
-                },
-                FanInfo {
-                    id: 51,
-                    label: "GPU 风扇".into(),
-                    sensor_temp_id: Some(262),
-                    max_rpm: Some(4800),
-                },
-            ],
-            sensors: vec![
-                SensorInfo {
-                    id: 257,
-                    label: "CPU 封装".into(),
-                },
-                SensorInfo {
-                    id: 262,
-                    label: "GPU 核心".into(),
-                },
-            ],
-            profiles: [0xA0u32, 0xA1, 0xA5, 0xA3, 0xAB]
-                .into_iter()
-                .map(ProfileInfo::from_id)
-                .collect(),
+            fans,
+            sensors,
+            profiles,
             balanced_profile: BALANCED_PROFILE,
-            gmode_profile: Some(G_MODE_PROFILE),
+            gmode_profile: self.thermal_available.then_some(G_MODE_PROFILE),
             power_read_error: None,
-            notes: vec!["模拟后端：不会读写真实硬件，用于演示与测试。".into()],
+            notes: if self.thermal_available {
+                vec!["模拟后端：不会读写真实硬件，用于演示与测试。".into()]
+            } else {
+                vec![
+                    "固件热控接口不可用：模拟缺少 AWCC WMI 接口".into(),
+                    "风扇与热策略控制已禁用；Windows 电源与 GPU 调校仍可使用".into(),
+                ]
+            },
         }
     }
 }
@@ -91,6 +130,7 @@ impl Backend for MockBackend {
     }
 
     fn read_thermal(&mut self) -> Result<ThermalReading, String> {
+        self.thermal_unavailable()?;
         let caps = self.caps();
         Ok(ThermalReading {
             profile_id: self.profile,
@@ -124,6 +164,7 @@ impl Backend for MockBackend {
     }
 
     fn set_profile(&mut self, profile_id: u32) -> Result<(), String> {
+        self.thermal_unavailable()?;
         self.profile = profile_id;
         if profile_id != CUSTOM_PROFILE {
             self.overrides.clear();
@@ -132,6 +173,7 @@ impl Backend for MockBackend {
     }
 
     fn set_fan_percent(&mut self, fan_id: u8, percent: u8) -> Result<(), String> {
+        self.thermal_unavailable()?;
         if self.profile != CUSTOM_PROFILE {
             return Err("模拟器：手动转速仅在 Custom (0x00) 下生效".into());
         }
