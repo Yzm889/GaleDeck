@@ -9,6 +9,7 @@ pub mod agent;
 pub mod backend;
 pub mod config;
 pub mod domain;
+pub mod policy;
 pub mod smart;
 #[cfg(windows)]
 pub mod tcc_probe;

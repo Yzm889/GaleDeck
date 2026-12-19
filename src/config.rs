@@ -77,6 +77,8 @@ pub struct Config {
     pub close_to_tray: bool,
     /// A context change has to stay stable for this long before auto mode acts.
     pub auto_delay_ms: u64,
+    /// Persisted palette key (`cool`, `crimson`, `ember`).
+    pub theme: String,
 }
 
 impl Default for Config {
@@ -99,6 +101,7 @@ impl Default for Config {
             poll_ms: 1000,
             close_to_tray: true,
             auto_delay_ms: 3000,
+            theme: "cool".into(),
             game_processes: [
                 "Cyberpunk2077.exe",
                 "GTA5.exe",
@@ -114,6 +117,14 @@ impl Default for Config {
             .map(|s| s.to_string())
             .collect(),
         }
+    }
+}
+
+pub fn normalize_theme(value: &str) -> String {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "crimson" | "redblue" | "red-blue" | "赤焰蓝" | "红蓝" => "crimson".into(),
+        "ember" | "orangeblue" | "orange-blue" | "熔橙蓝" | "橙蓝" => "ember".into(),
+        _ => "cool".into(),
     }
 }
 
@@ -145,6 +156,9 @@ impl Config {
         }
         if let Some(v) = kv.get("close_to_tray") {
             cfg.close_to_tray = parse_bool(v);
+        }
+        if let Some(v) = kv.get("theme") {
+            cfg.theme = normalize_theme(v);
         }
         if let Some(v) = kv.get("auto_delay_ms").and_then(|v| v.parse::<u64>().ok()) {
             cfg.auto_delay_ms = v.clamp(500, 30_000);
@@ -226,10 +240,15 @@ impl Config {
         let header = if preset {
             "# GaleDeck preset v1\npreset_version=1\n"
         } else {
-            "# GaleDeck configuration v5\n"
+            "# GaleDeck configuration v6\n"
+        };
+        let theme_line = if preset {
+            String::new()
+        } else {
+            format!("theme={}\n", normalize_theme(&self.theme))
         };
         format!(
-            "{header}auto_enabled={}\nauto_game={}\nauto_battery={}\nauto_delay_ms={}\npower_link={}\ntelemetry_log={}\nclose_to_tray={}\n\
+            "{header}{theme_line}auto_enabled={}\nauto_game={}\nauto_battery={}\nauto_delay_ms={}\npower_link={}\ntelemetry_log={}\nclose_to_tray={}\n\
  fan_mode={}\ngpu_tuning={}\ngpu_core_mhz={}\ngpu_mem_mhz={}\nmanual_cpu={}\nmanual_gpu={}\ncurve={}\ncurve_name={}\npoll_ms={}\n\
 game_processes={}\n\
 power_boost_ac={}\npower_boost_dc={}\npower_epp_ac={}\npower_epp_dc={}\npower_max_ac={}\npower_max_dc={}\n",

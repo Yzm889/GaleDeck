@@ -115,6 +115,7 @@ pub enum Hit {
     Slider(SliderId),
     ApplyManual,
     Refresh,
+    ThemeCycle,
     Restore,
     Export,
     OpenData,
@@ -214,7 +215,10 @@ fn reduced_motion_preferred() -> bool {
 
 #[cfg(test)]
 mod log_filter_tests {
-    use super::{ease_out_cubic, log_matches_filter, transition_progress};
+    use super::{
+        ease_out_cubic, fan_angle_for, fan_speed_deg_per_sec, log_matches_filter,
+        transition_progress,
+    };
     use crate::domain::LogLevel;
 
     #[test]
@@ -255,6 +259,25 @@ mod log_filter_tests {
         assert_eq!(transition_progress(0, 220, true), 1.0);
         assert_eq!(transition_progress(10, 0, false), 1.0);
     }
+
+    #[test]
+    fn fan_animation_speed_scales_with_rpm_and_respects_reduced_motion() {
+        assert_eq!(fan_speed_deg_per_sec(0), 0.0);
+        assert_eq!(fan_speed_deg_per_sec(99), 0.0);
+        let slow = fan_speed_deg_per_sec(1_000);
+        let mid = fan_speed_deg_per_sec(2_500);
+        let fast = fan_speed_deg_per_sec(4_500);
+        assert!(slow > 0.0 && slow < mid && mid < fast);
+        // Saturation at 5,000 RPM keeps the animation visually calm.
+        assert_eq!(fan_speed_deg_per_sec(9_000), 535.0);
+        assert_eq!(fan_angle_for(2_000, 0, true, 3.0), 0.0);
+        assert_eq!(fan_angle_for(0, 0, false, 3.0), 0.0);
+        assert!(fan_angle_for(2_000, 0, false, 1.0) != fan_angle_for(2_000, 0, false, 0.5));
+        assert_ne!(
+            fan_angle_for(2_000, 0, false, 1.0),
+            fan_angle_for(2_000, 1, false, 1.0)
+        );
+    }
 }
 
 pub struct App {
@@ -278,6 +301,7 @@ pub struct App {
     pub(crate) drag_range: (f32, f32),
     pub(crate) curve_plot: Option<(f32, f32, f32, f32)>,
     pub(crate) started: Instant,
+    pub(crate) last_fan_frame: Instant,
     pub(crate) fatal: Option<String>,
     pub(crate) toast: Option<(String, Instant, LogLevel)>,
     pub(crate) curve_draft: Vec<u8>,
@@ -345,6 +369,7 @@ impl App {
             drag_range: (0.0, 1.0),
             curve_plot: None,
             started: Instant::now(),
+            last_fan_frame: Instant::now(),
             fatal: None,
             toast: None,
             curve_draft: CURVE_BALANCED.to_vec(),
@@ -446,6 +471,36 @@ impl App {
 
     fn animation_active(&self) -> bool {
         self.page_enter_progress() < 1.0 || self.toast_enter_progress() < 1.0
+    }
+
+    /// Dashboard fans spin only while visible and not in reduced-motion mode.
+    /// Rendering is throttled in `timer_tick`, so the animation costs a few
+    /// polygons per frame at a low cadence rather than a continuous 60 FPS loop.
+    pub(crate) fn fan_animation_due(&self) -> bool {
+        if self.motion_reduced || self.page != Page::Dashboard || self.hwnd.0.is_null() {
+            return false;
+        }
+        let visible =
+            unsafe { IsWindowVisible(self.hwnd).as_bool() && !IsIconic(self.hwnd).as_bool() };
+        if !visible {
+            return false;
+        }
+        self.snap
+            .thermal
+            .fans
+            .iter()
+            .any(|f| f.rpm.unwrap_or(0) >= 300)
+    }
+
+    /// Rotation angle in degrees for a fan, driven by its measured RPM.
+    /// Faster RPM means faster angular speed; reduced motion pins the blades.
+    pub(crate) fn fan_spin_deg(&self, rpm: u32, slot: usize) -> f32 {
+        fan_angle_for(
+            rpm,
+            slot,
+            self.motion_reduced,
+            self.started.elapsed().as_secs_f32(),
+        )
     }
 
     // ---------- shell integration ----------
@@ -880,6 +935,11 @@ impl App {
             Hit::Refresh => {
                 self.send(Command::Refresh);
                 self.toast("已请求立即刷新遥测", LogLevel::Action);
+            }
+            Hit::ThemeCycle => {
+                let next = super::theme::ThemeId::parse(&self.snap.theme).next();
+                self.send(Command::SetTheme(next.key().to_string()));
+                self.toast(format!("外观主题：{}", next.name()), LogLevel::Action);
             }
             Hit::Restore => {
                 self.send(Command::Restore);
@@ -1551,6 +1611,11 @@ impl App {
         }
         if self.animation_active() {
             self.invalidate();
+        } else if self.fan_animation_due()
+            && self.last_fan_frame.elapsed() >= Duration::from_millis(65)
+        {
+            self.last_fan_frame = Instant::now();
+            self.invalidate();
         }
     }
 
@@ -1687,6 +1752,8 @@ fn placeholder_snapshot() -> Snapshot {
         },
         smart: None,
         notice: None,
+        control_mode: crate::policy::ControlMode::Manual,
+        theme: "cool".into(),
     }
 }
 
@@ -1704,11 +1771,10 @@ fn demo_commands(action: &str) -> Vec<Command> {
             Command::SetFanMode(FanMode::Adaptive),
         ],
         "manual" => vec![Command::SetManualFans { cpu: 66, gpu: 58 }],
-        "auto" => vec![Command::SetAuto {
-            enabled: true,
-            game: true,
-            battery: true,
-        }],
+        "auto" => vec![Command::SetScenario(ScenarioId::Smart)],
+        "theme-red" | "crimson" => vec![Command::SetTheme("crimson".into())],
+        "theme-ember" | "ember" => vec![Command::SetTheme("ember".into())],
+        "theme-cool" | "cool" => vec![Command::SetTheme("cool".into())],
         "telemetry" => vec![Command::SetTelemetry(true)],
         "powerlink" => vec![Command::SetPowerLink(true)],
         "powertune" => vec![Command::ApplyPower(PowerSettings {
@@ -1761,6 +1827,28 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
     } else {
         DefWindowProcW(hwnd, msg, wparam, lparam)
     }
+}
+
+/// Angular speed (degrees/second) for a fan speed. Stopped fans stay still;
+/// higher RPM spins faster with a 5000 RPM saturation for a calm visual range.
+pub(crate) fn fan_speed_deg_per_sec(rpm: u32) -> f32 {
+    if rpm < 100 {
+        0.0
+    } else {
+        65.0 + (rpm as f32 / 5000.0).clamp(0.0, 1.0) * 470.0
+    }
+}
+
+/// Deterministic blade angle used by both the live UI and unit tests.
+pub(crate) fn fan_angle_for(rpm: u32, slot: usize, reduced_motion: bool, elapsed_s: f32) -> f32 {
+    if reduced_motion {
+        return 0.0;
+    }
+    let speed = fan_speed_deg_per_sec(rpm);
+    if speed <= 0.0 {
+        return 0.0;
+    }
+    ((elapsed_s * speed) + slot as f32 * 37.0) % 360.0
 }
 
 fn should_prompt_pending_restore(simulate: bool, screenshot: bool, has_rollback: bool) -> bool {

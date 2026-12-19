@@ -18,11 +18,11 @@ pub fn render(app: &mut App, c: &mut Canvas, area: Area) {
         compact,
     );
     let (status, color) = if !s.auto_enabled {
-        ("智能托管 · 手动".to_string(), MUTED)
+        ("自动模式 · 手动锁定".to_string(), MUTED)
     } else if s.auto_pending.is_some() {
-        ("托管 · 等待确认".to_string(), TEXT_2)
+        ("自动模式 · 等待确认".to_string(), TEXT_2)
     } else {
-        ("智能托管 · 已开启".to_string(), LIME)
+        ("自动模式 · 已开启".to_string(), LIME)
     };
     header_status(app, c, &area, &status, color, 0.0, area.y - 2.0);
 
@@ -58,7 +58,7 @@ fn draw_automation(
 ) {
     card(c, x, y, w, h, 8.0);
     c.text(
-        "自动托管与游戏名单",
+        "自动模式与游戏名单",
         x + 24.0,
         y + 15.0,
         17.0,
@@ -68,7 +68,7 @@ fn draw_automation(
         LEFT,
     );
     c.text(
-        "手动切换在当前上下文中优先；名单只精确匹配游戏的前台进程名",
+        "自动模式按负载/温度/电源选择安静、均衡或 G；任何手动选择都会立即锁定并关闭自动",
         x + 24.0,
         y + 41.0,
         10.8,
@@ -83,8 +83,8 @@ fn draw_automation(
     let start = y + 73.0;
     let rows = [
         (
-            "自动托管总开关",
-            "关闭后停止自动切换，仍可手动选择任意场景",
+            "自动模式总开关",
+            "关闭后手动锁定当前状态，仍可随时再开启或手动切换",
             s.auto_enabled,
             LIME,
             Icon::Shield,
@@ -101,8 +101,8 @@ fn draw_automation(
             s.auto_enabled,
         ),
         (
-            "拔电 → 智能模式",
-            "切到电池后进入智能日常档；接回电源恢复正常",
+            "拔电 → 安静/均衡",
+            "离电低负载进入安静档，负载或温度升高回到均衡",
             s.auto_battery,
             LIME,
             Icon::Battery,
@@ -111,7 +111,7 @@ fn draw_automation(
         ),
         (
             "联动 Windows 电源策略",
-            "切换场景或智能档位时同步 CPU 策略与 GPU 调校",
+            "切换场景或自动档位时同步 CPU 策略与 GPU 调校",
             s.power_link,
             BLUE,
             Icon::Power,

@@ -6,7 +6,16 @@
 
 当前基线：`v0.7.0`，原生 Rust + Win32/GDI+，37 项单元测试通过；真实后端原先硬依赖 `root\wmi:AWCCWmiMethodFunction`，TCC 尚未进入项目；已有 AWCC 桥接、G 模式双风扇保活、RPM 反馈核验、智能闭环、Windows 电源策略、NVML GPU 偏移、回滚与启动诊断。
 
-当前进度（2026-12-19）：**Phase 1、Phase 2 已完成**（仍在 `feat/unified-thermal-engine` 分支，尚未改版本号）——真实后端去 AWCC 硬依赖、缺失 AWCC 时按能力降级启动、电源/GPU 路径保持可用、`doctor --json` 输出能力矩阵；默认 GUI 测试 45 项通过（41 lib + 4 main），并用 `GALEDECK_AWCC_SCRIPT` 指向不存在脚本验证了真实后端降级路径。Phase 2 只读 TCC 探测结论见 `docs/TCC_PROBE_G15_5520.md`。
+当前进度（2026-12-19）：**Phase 1、Phase 2 已完成**；**Phase 3 纯逻辑完成并已接入自动/手动主路径**；**Phase 5 的手动锁定、自动卡片、主题切换与风扇动效已落地**。仍在 `feat/unified-thermal-engine` 分支，尚未改版本号。
+
+- Phase 1：真实后端去 AWCC 硬依赖、缺失 AWCC 时按能力降级启动、电源/GPU 路径保持可用、`doctor --json` 输出能力矩阵；用 `GALEDECK_AWCC_SCRIPT` 指向不存在脚本验证真实后端降级路径。
+- Phase 2：只读 TCC 探测结论见 `docs/TCC_PROBE_G15_5520.md`；G15 5520 无安全运行时写入接口，CPU 温度墙走 Windows 电源/睿频上限兜底。
+- Phase 3（已完成纯逻辑与最小接入）：新增 `src/policy.rs`，包含 `ControlMode`、`ThermalIntent`、`ThermalBudget`、`AutoInput`、带滞回的 `decide_auto` 与带 dwell 计数的 `AutoPolicy`，并配 23 项纯逻辑测试。Agent 的自动模式改为使用策略决策：前台游戏/AC 高温高载 → 性能(G)，离电低载低温 → 安静，其余 → 均衡；手动点击任何场景/散热方式/手动转速会立即关闭自动并锁定，自动不得抢回；自动原因写入日志，`auto_delay_ms` 防抖保留；配置升级为 v6，新增 `theme` 持久化字段。
+- Phase 4（部分）：统一策略已驱动现有 AWCC profile、风扇模式、Windows 电源与 GPU 调校事务；`ThermalBudget` 数值尚未全部映射到风扇占空比上限/CPU 温度墙动态收紧，执行器读回矩阵与控制权冲突检测仍待补齐。
+- Phase 5（部分完成）：主页第 5 张卡改为「自动」（进入自动模式并显示当前实际执行的均衡/安静/G，手动卡片仍可一键锁定）；顶栏新增三套主题循环切换（冷钢蓝/赤焰蓝/熔橙蓝，持久化到配置，Canvas 边界统一重映射色板）；主页双风扇图标按 RPM 驱动旋转（100 RPM 以下静止，5000 RPM 饱和，65°C/CPU 与 GPU 双色），`GALEDECK_REDUCED_MOTION=1` 或系统减弱动效时保持静止，仅在 Dashboard 可见且非最小化时按约 12 FPS 节流重绘。截图验证：1440×900 三主题、1120×720 赤焰蓝紧凑布局、减弱动效。
+- Phase 6/7：按游戏绑定、真机对比验收与 v1.0 发布尚未开始；未做虚假性能声明。
+
+基线测试：默认 GUI 特性与 `--no-default-features` CLI 特性均通过（见最新 `cargo test` 输出），`cargo fmt --check` 通过。
 
 ---
 
@@ -200,6 +209,8 @@ PolicyDecision {
 
 ### Phase 3 / PR2：统一策略控制器（纯逻辑，v0.8.0-alpha.2）
 
+**状态：已完成纯逻辑与最小接入（2026-12-19）** — `src/policy.rs` + 23 项测试；Agent 已使用 `decide_auto` 替换旧的“离电→智能”硬编码，强制手动锁定。预算到执行器占空比/CPU 温度墙的完整映射归入 Phase 4 未完成项。
+
 **目标**：先写确定性策略引擎与测试，再接硬件。
 
 - 新增 `policy.rs`：`ControlMode + ThermalBudget` → `PolicyDecision` 纯函数与状态机。
@@ -210,6 +221,8 @@ PolicyDecision {
 **验收**：纯逻辑测试全绿；无硬件写入；关键决策输出 `reasons` 可用于日志解释；明确验证“手动模式优先于自动规则”。
 
 ### Phase 4 / PR3：执行器接入与统一事务（v0.8.0-beta.1）
+
+**状态：部分完成（2026-12-19）** — 自动决策已接入现有场景/风扇/电源/GPU 事务，手动锁定与自动原因日志已落地；`ThermalBudget` 对风扇上限、CPU 温度墙（Windows 电源兜底）的动态限制、执行器期望/回读诊断表与控制权冲突检测待完成。
 
 **目标**：让统一策略真正驱动 AWCC 风扇、TCC（若可用）、电源、GPU，并保持可恢复。
 
@@ -229,6 +242,8 @@ PolicyDecision {
 ### 界面交互原则：手动选择保留，自动模式可选
 
 ### Phase 5 / PR4：手动 + 自动双模式界面（v0.9.0）
+
+**状态：部分完成（2026-12-19）** — 首页自动卡片、手动立即锁定、自动运行中“自动选用”提示、顶栏自动状态、三主题切换（冷钢蓝/赤焰蓝/熔橙蓝）与双风扇 RPM 驱动动效已实现并截图验证；「锁定为当前手动配置」按钮、自定义意图独立入口、高级执行器回读表与自动范围设置仍待补齐。
 
 **目标**：保留所有手动控制权，同时增加清晰的「自动」模式；不是功能开关拼盘，也不剥夺用户选择。
 

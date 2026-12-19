@@ -1,5 +1,6 @@
 //! Shared, platform-neutral data model for GaleDeck.
 
+use crate::policy::ControlMode;
 use std::fmt;
 
 pub const BALANCED_PROFILE: u32 = 0xA0;
@@ -77,9 +78,9 @@ impl ScenarioId {
     pub fn name(self) -> &'static str {
         match self {
             Self::GMode => "G 模式",
-            Self::Balanced => "正常",
+            Self::Balanced => "均衡",
             Self::Quiet => "静音",
-            Self::Smart => "智能模式",
+            Self::Smart => "自动",
             Self::Manual => "手动模式",
             Self::Custom => "自定义",
         }
@@ -90,7 +91,7 @@ impl ScenarioId {
             Self::GMode => "G MODE",
             Self::Balanced => "NORMAL",
             Self::Quiet => "QUIET",
-            Self::Smart => "SMART",
+            Self::Smart => "AUTO",
             Self::Manual => "MANUAL",
             Self::Custom => "CUSTOM",
         }
@@ -101,7 +102,7 @@ impl ScenarioId {
             Self::GMode => "双风扇满转，CPU/GPU 协同调校",
             Self::Balanced => "日常办公与娱乐的平衡，性能与噪声兼顾",
             Self::Quiet => "压低睿频与噪声，适合办公、影音与夜间",
-            Self::Smart => "负载前馈 + 温度闭环，按需加速与缓降",
+            Self::Smart => "按负载、温度与电源自动升降档，手动选择立即锁定",
             Self::Manual => "自定双风扇转速，温度保护仍然生效",
             Self::Custom => "兼容旧配置的内部模式",
         }
@@ -527,6 +528,10 @@ pub struct Snapshot {
     /// Present only while the Smart controller owns the fans.
     pub smart: Option<SmartStatus>,
     pub notice: Option<String>,
+    /// Auto overrides are allowed only in `Auto`; any manual choice locks.
+    pub control_mode: ControlMode,
+    /// Persisted UI palette key (`cool`, `crimson`, `ember`).
+    pub theme: String,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

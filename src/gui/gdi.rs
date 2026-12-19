@@ -2,6 +2,7 @@
 //! bitmap, then blitted to the window DC, which gives us flicker-free paint
 //! and an exact PNG export of the same pixels for documentation/screenshots.
 
+use super::theme::map_color;
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::Once;
@@ -162,6 +163,7 @@ impl Canvas {
     }
 
     pub fn clear(&self, color: u32) {
+        let color = map_color(color);
         unsafe {
             let _ = GdipGraphicsClear(self.g, color);
         }
@@ -217,6 +219,7 @@ impl Canvas {
     // ---------- primitives ----------
 
     pub fn fill_rect(&self, x: f32, y: f32, w: f32, h: f32, color: u32) {
+        let color = map_color(color);
         unsafe {
             let mut b: *mut GpSolidFill = std::ptr::null_mut();
             if GdipCreateSolidFill(color, &mut b).0 == 0 {
@@ -227,6 +230,7 @@ impl Canvas {
     }
 
     pub fn fill_rect_v(&self, x: f32, y: f32, w: f32, h: f32, top: u32, bottom: u32) {
+        let (top, bottom) = (map_color(top), map_color(bottom));
         unsafe {
             let (p1, p2) = (PointF { X: x, Y: y }, PointF { X: x, Y: y + h });
             let mut b: *mut GpLineGradient = std::ptr::null_mut();
@@ -238,6 +242,7 @@ impl Canvas {
     }
 
     pub fn fill_rect_h(&self, x: f32, y: f32, w: f32, h: f32, left: u32, right: u32) {
+        let (left, right) = (map_color(left), map_color(right));
         unsafe {
             let (p1, p2) = (PointF { X: x, Y: y }, PointF { X: x + w, Y: y });
             let mut b: *mut GpLineGradient = std::ptr::null_mut();
@@ -279,6 +284,7 @@ impl Canvas {
     }
 
     pub fn fill_round(&self, x: f32, y: f32, w: f32, h: f32, r: f32, color: u32) {
+        let color = map_color(color);
         unsafe {
             let p = Self::rounded_path(x, y, w, h, r);
             if p.is_null() {
@@ -294,6 +300,7 @@ impl Canvas {
     }
 
     pub fn stroke_round(&self, x: f32, y: f32, w: f32, h: f32, r: f32, color: u32, width: f32) {
+        let color = map_color(color);
         unsafe {
             let p = Self::rounded_path(x, y, w, h, r);
             if p.is_null() {
@@ -309,6 +316,7 @@ impl Canvas {
     }
 
     pub fn fill_round_v(&self, x: f32, y: f32, w: f32, h: f32, r: f32, top: u32, bottom: u32) {
+        let (top, bottom) = (map_color(top), map_color(bottom));
         unsafe {
             let p = Self::rounded_path(x, y, w, h, r);
             if p.is_null() {
@@ -334,6 +342,7 @@ impl Canvas {
     }
 
     pub fn fill_circle(&self, cx: f32, cy: f32, r: f32, color: u32) {
+        let color = map_color(color);
         unsafe {
             let mut b: *mut GpSolidFill = std::ptr::null_mut();
             if GdipCreateSolidFill(color, &mut b).0 == 0 {
@@ -345,6 +354,7 @@ impl Canvas {
     }
 
     pub fn stroke_circle(&self, cx: f32, cy: f32, r: f32, color: u32, width: f32) {
+        let color = map_color(color);
         unsafe {
             let mut pen: *mut GpPen = std::ptr::null_mut();
             if GdipCreatePen1(color, width, Unit(2), &mut pen).0 == 0 {
@@ -378,6 +388,7 @@ impl Canvas {
             }
             return;
         }
+        let color = map_color(color);
         unsafe {
             let mut p: *mut GpPath = std::ptr::null_mut();
             if GdipCreatePath(FillMode(1), &mut p).0 != 0 {
@@ -399,6 +410,7 @@ impl Canvas {
     }
 
     fn make_pen(color: u32, width: f32, round_caps: bool) -> *mut GpPen {
+        let color = map_color(color);
         unsafe {
             let mut pen: *mut GpPen = std::ptr::null_mut();
             if GdipCreatePen1(color, width, Unit(2), &mut pen).0 != 0 {
@@ -471,6 +483,7 @@ impl Canvas {
         if pts.len() < 3 {
             return;
         }
+        let color = map_color(color);
         unsafe {
             let mut path: *mut GpPath = std::ptr::null_mut();
             if GdipCreatePath(FillMode(1), &mut path).0 != 0 {
@@ -495,6 +508,7 @@ impl Canvas {
         if pts.len() < 2 {
             return;
         }
+        let (top, bottom) = (map_color(top), map_color(bottom));
         unsafe {
             let mut path: *mut GpPath = std::ptr::null_mut();
             if GdipCreatePath(FillMode(1), &mut path).0 != 0 {
@@ -624,6 +638,7 @@ impl Canvas {
         if s.is_empty() {
             return x;
         }
+        let color = map_color(color);
         let w = self.measure(s, size, bold, kind);
         let dx = match align {
             TextAlign::Left => x,

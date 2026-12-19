@@ -69,12 +69,21 @@ fn draw_scenario_rail(app: &mut App, c: &mut Canvas, x: f32, y: f32, w: f32, h: 
     let item_gap = if w < 960.0 { 9.0 } else { 12.0 };
     let cw = (w - item_gap * 4.0) / 5.0;
     let active = effective_scenario(&app.snap);
-    let descriptions = ["低噪办公", "日常均衡", "极限散热", "按需增风", "双扇定速"];
+    let auto_on = app.snap.auto_enabled;
+    let descriptions = ["低噪办公", "日常均衡", "极限散热", "自动升降", "双扇定速"];
     for (idx, id) in ScenarioId::ALL.iter().enumerate() {
         let bx = x + idx as f32 * (cw + item_gap);
         let meta = scenario_meta(*id);
         let hit = Hit::Scenario(*id);
-        let is_active = active == Some(*id);
+        let is_auto_card = *id == ScenarioId::Smart;
+        // In Auto the 自动 card stays highlighted while the header shows the
+        // concrete budget currently executing (安静/均衡/G).
+        let is_active = if auto_on {
+            is_auto_card
+        } else {
+            active == Some(*id)
+        };
+        let auto_selected = auto_on && !is_auto_card && active == Some(*id);
         let hovered = app.hover == Some(hit);
         let bg = if is_active {
             mix(PANEL, meta.accent, 0.09)
@@ -140,7 +149,23 @@ fn draw_scenario_rail(app: &mut App, c: &mut Canvas, x: f32, y: f32, w: f32, h: 
         if is_active {
             dot(c, bx + cw - 35.0, y + h - 17.0, 3.0, meta.accent);
             c.text(
-                "运行中",
+                if is_auto_card {
+                    "自动中"
+                } else {
+                    "运行中"
+                },
+                bx + cw - 14.0,
+                y + h - 24.0,
+                9.8,
+                meta.accent,
+                true,
+                SANS,
+                RIGHT,
+            );
+        } else if auto_selected {
+            dot(c, bx + cw - 47.0, y + h - 17.0, 2.6, a(meta.accent, 190));
+            c.text(
+                "自动选用",
                 bx + cw - 14.0,
                 y + h - 24.0,
                 9.8,
@@ -205,17 +230,19 @@ fn draw_hero(app: &mut App, c: &mut Canvas, x: f32, y: f32, w: f32, h: f32, comp
         LEFT,
     );
     c.text(title, x + 60.0, y + 32.0, 23.0, TEXT, true, SANS, LEFT);
-    let state = if let Some(smart) = &app.snap.smart {
+    let state = if app.snap.auto_enabled {
+        "自动策略 · 手动选择即锁定".to_string()
+    } else if let Some(smart) = &app.snap.smart {
         if smart.performance {
-            "智能闭环 · 高性能档"
+            "智能闭环 · 高性能档".into()
         } else {
-            "智能闭环 · 日常档"
+            "智能闭环 · 日常档".into()
         }
     } else {
-        fan_mode_name(app.snap.fan_mode)
+        fan_mode_name(app.snap.fan_mode).to_string()
     };
     c.text(
-        state,
+        &state,
         x + 60.0,
         y + 62.0,
         10.3,
@@ -248,11 +275,24 @@ fn draw_hero(app: &mut App, c: &mut Canvas, x: f32, y: f32, w: f32, h: f32, comp
 
     let footer_y = y + h - 68.0;
     divider(c, x + 20.0, footer_y, w - 40.0);
-    let cpu_rpm = fmt_rpm(fan_rpm_of(&app.snap, 0));
-    let gpu_rpm = fmt_rpm(fan_rpm_of(&app.snap, 1));
+    let cpu_rpm = fan_rpm_of(&app.snap, 0);
+    let gpu_rpm = fan_rpm_of(&app.snap, 1);
+    let cpu_rpm_num = cpu_rpm.unwrap_or(0);
+    let gpu_rpm_num = gpu_rpm.unwrap_or(0);
+    let fan_r = if compact { 11.5 } else { 12.5 };
+    let fan_cy = footer_y + 35.0;
+    draw_fan(
+        c,
+        x + 33.0,
+        fan_cy,
+        fan_r,
+        LIME,
+        cpu_rpm_num,
+        app.fan_spin_deg(cpu_rpm_num, 0),
+    );
     c.text(
         "CPU 风扇",
-        x + 22.0,
+        x + 55.0,
         footer_y + 13.0,
         10.3,
         MUTED,
@@ -261,18 +301,27 @@ fn draw_hero(app: &mut App, c: &mut Canvas, x: f32, y: f32, w: f32, h: f32, comp
         LEFT,
     );
     c.text(
-        &format!("{cpu_rpm} RPM"),
-        x + 22.0,
+        &format!("{} RPM", fmt_rpm(cpu_rpm)),
+        x + 55.0,
         footer_y + 31.0,
         15.0,
         TEXT_2,
         true,
         NUM,
         LEFT,
+    );
+    draw_fan(
+        c,
+        x + w - 33.0,
+        fan_cy,
+        fan_r,
+        CYAN,
+        gpu_rpm_num,
+        app.fan_spin_deg(gpu_rpm_num, 1),
     );
     c.text(
         "GPU 风扇",
-        x + w - 22.0,
+        x + w - 55.0,
         footer_y + 13.0,
         10.3,
         MUTED,
@@ -281,8 +330,8 @@ fn draw_hero(app: &mut App, c: &mut Canvas, x: f32, y: f32, w: f32, h: f32, comp
         RIGHT,
     );
     c.text(
-        &format!("{gpu_rpm} RPM"),
-        x + w - 22.0,
+        &format!("{} RPM", fmt_rpm(gpu_rpm)),
+        x + w - 55.0,
         footer_y + 31.0,
         15.0,
         TEXT_2,
@@ -290,6 +339,36 @@ fn draw_hero(app: &mut App, c: &mut Canvas, x: f32, y: f32, w: f32, h: f32, comp
         NUM,
         RIGHT,
     );
+}
+
+/// Small rotating fan glyph. Blades are four lightweight polygons; reduced
+/// motion (or a stopped fan) leaves them static, and angular speed follows RPM.
+fn draw_fan(c: &mut Canvas, cx: f32, cy: f32, r: f32, color: u32, rpm: u32, angle_deg: f32) {
+    let active = rpm >= 100;
+    let blade_color = if active { a(color, 210) } else { a(color, 105) };
+    c.fill_circle(cx, cy, r, mix(PANEL, color, 0.08));
+    c.stroke_circle(cx, cy, r, a(color, if active { 140 } else { 80 }), 1.2);
+    let base = angle_deg.to_radians();
+    for k in 0..4 {
+        let a0 = base + k as f32 * std::f32::consts::FRAC_PI_2;
+        let tip = a0;
+        let left = a0 - 0.55;
+        let right = a0 + 0.55;
+        let hub_r = r * 0.22;
+        let mid_r = r * 0.55;
+        let tip_r = r * 0.86;
+        let pts = [
+            Point::new(cx + hub_r * left.cos(), cy + hub_r * left.sin()),
+            Point::new(cx + mid_r * left.cos(), cy + mid_r * left.sin()),
+            Point::new(cx + tip_r * tip.cos(), cy + tip_r * tip.sin()),
+            Point::new(cx + mid_r * right.cos(), cy + mid_r * right.sin()),
+            Point::new(cx + hub_r * right.cos(), cy + hub_r * right.sin()),
+        ];
+        c.fill_polygon(&pts, blade_color);
+    }
+    c.fill_circle(cx, cy, r * 0.26, PANEL);
+    c.stroke_circle(cx, cy, r * 0.26, a(color, 190), 1.1);
+    c.fill_circle(cx, cy, r * 0.11, color);
 }
 
 fn draw_temp_gauge(
@@ -558,7 +637,7 @@ fn draw_hardware_strip(app: &mut App, c: &mut Canvas, x: f32, y: f32, w: f32, h:
 fn draw_automation_strip(app: &mut App, c: &mut Canvas, x: f32, y: f32, w: f32, h: f32) {
     card(c, x, y, w, h, 8.0);
     app.region(x, y, w, h, Hit::Nav(Page::Rules));
-    c.text("自动托管", x + 20.0, y + 12.0, 13.5, TEXT, true, SANS, LEFT);
+    c.text("自动模式", x + 20.0, y + 12.0, 13.5, TEXT, true, SANS, LEFT);
     toggle(c, x + w - 64.0, y + 10.0, app.snap.auto_enabled, LIME);
     app.region(x + w - 72.0, y + 6.0, 62.0, 36.0, Hit::AutoMain);
     c.text(
@@ -579,7 +658,7 @@ fn draw_automation_strip(app: &mut App, c: &mut Canvas, x: f32, y: f32, w: f32, 
     let half = (w - 40.0) / 2.0;
     for (idx, (label, hit, on)) in [
         ("游戏 → G", Hit::AutoGame, app.snap.auto_game),
-        ("离电 → 智能", Hit::AutoBattery, app.snap.auto_battery),
+        ("离电 → 安静", Hit::AutoBattery, app.snap.auto_battery),
     ]
     .iter()
     .enumerate()

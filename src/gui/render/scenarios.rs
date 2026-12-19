@@ -470,7 +470,7 @@ fn draw_automation_card(
 ) {
     card(c, x, y, w, h, 8.0);
     c.text(
-        "自动托管策略",
+        "自动模式策略",
         x + 22.0,
         y + (if compact { 13.0 } else { 16.0 }),
         17.0,
@@ -493,8 +493,8 @@ fn draw_automation_card(
     let rows = [
         (
             Hit::AutoMain,
-            "自动托管总开关",
-            "关闭时仍可手动切换任意场景",
+            "自动模式总开关",
+            "关闭后手动锁定当前状态，可随时再开启",
             app.snap.auto_enabled,
             LIME,
             Icon::Shield,
@@ -509,8 +509,8 @@ fn draw_automation_card(
         ),
         (
             Hit::AutoBattery,
-            "离电自动智能",
-            "拔掉电源后自动切到智能日常档",
+            "离电自动安静",
+            "拔掉电源后低负载自动进入安静档",
             app.snap.auto_battery,
             LIME,
             Icon::Battery,
@@ -518,7 +518,7 @@ fn draw_automation_card(
         (
             Hit::PowerLink,
             "场景联动电源策略",
-            "场景或智能档位联动 CPU/GPU 调校",
+            "场景或自动档位联动 CPU/GPU 调校",
             app.snap.power_link,
             BLUE,
             Icon::Power,

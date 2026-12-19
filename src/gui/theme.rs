@@ -32,6 +32,322 @@ pub const LEFT: TextAlign = TextAlign::Left;
 pub const CENTER: TextAlign = TextAlign::Center;
 pub const RIGHT: TextAlign = TextAlign::Right;
 
+// ---------- switchable palettes ----------
+//
+// Rendering code keeps using the palette constants above. A single hue remap
+// at the Canvas boundary recolours every surface, accent and translucent wash
+// without touching hundreds of call sites. Text is drawn after mapping too,
+// so contrast stays predictable in each theme.
+
+use std::sync::atomic::{AtomicU8, Ordering};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum ThemeId {
+    /// Original graphite + steel blue.
+    #[default]
+    Cool,
+    /// Red primary accent with a cool blue secondary (GPU / data).
+    Crimson,
+    /// Warm orange primary accent with a cool blue secondary.
+    Ember,
+}
+
+impl ThemeId {
+    pub const ALL: [ThemeId; 3] = [ThemeId::Cool, ThemeId::Crimson, ThemeId::Ember];
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Cool => "cool",
+            Self::Crimson => "crimson",
+            Self::Ember => "ember",
+        }
+    }
+    pub fn parse(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "crimson" | "redblue" | "red-blue" | "红蓝" | "赤焰蓝" => Self::Crimson,
+            "ember" | "orangeblue" | "orange-blue" | "橙蓝" | "熔橙蓝" => Self::Ember,
+            _ => Self::Cool,
+        }
+    }
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Cool => "冷钢蓝",
+            Self::Crimson => "赤焰蓝",
+            Self::Ember => "熔橙蓝",
+        }
+    }
+    pub fn next(self) -> Self {
+        match self {
+            Self::Cool => Self::Crimson,
+            Self::Crimson => Self::Ember,
+            Self::Ember => Self::Cool,
+        }
+    }
+    fn code(self) -> u8 {
+        match self {
+            Self::Cool => 0,
+            Self::Crimson => 1,
+            Self::Ember => 2,
+        }
+    }
+    fn from_code(code: u8) -> Self {
+        match code {
+            1 => Self::Crimson,
+            2 => Self::Ember,
+            _ => Self::Cool,
+        }
+    }
+}
+
+static ACTIVE_THEME: AtomicU8 = AtomicU8::new(0);
+
+pub fn set_active_theme(theme: ThemeId) {
+    ACTIVE_THEME.store(theme.code(), Ordering::Relaxed);
+}
+
+pub fn active_theme() -> ThemeId {
+    ThemeId::from_code(ACTIVE_THEME.load(Ordering::Relaxed))
+}
+
+/// Translate a cool-palette colour into the active palette, preserving alpha.
+/// Exact palette colours get tuned foreground/surface values; mixed or
+/// translucent colours are hue-rotated while keeping their lightness so tints
+/// and graph washes still blend naturally.
+pub fn map_color(color: u32) -> u32 {
+    let theme = active_theme();
+    if theme == ThemeId::Cool {
+        return color;
+    }
+    remap_color(color, theme)
+}
+
+pub fn remap_color(color: u32, theme: ThemeId) -> u32 {
+    if theme == ThemeId::Cool {
+        return color;
+    }
+    let alpha = color & 0xFF00_0000;
+    let key = color & 0x00FF_FFFF;
+    let remapped = match palette_index(key) {
+        Some(idx) => theme_palette(theme)[idx],
+        None => hue_remap(key, theme),
+    };
+    alpha | remapped
+}
+
+const PALETTE_KEYS: [u32; 20] = [
+    0x0C1014, // BG (12,16,20)
+    0x10151A, // SIDEBAR (16,21,26)
+    0x171D23, // PANEL (23,29,35)
+    0x1F272E, // PANEL_2 (31,39,46)
+    0x10161B, // INSET (16,22,27)
+    0x2B353E, // BORDER (43,53,62)
+    0x404D58, // BORDER_2 (64,77,88)
+    0xEEF3F6, // TEXT (238,243,246)
+    0xC9D4DC, // TEXT_2 (201,212,220)
+    0x99A7B2, // MUTED (153,167,178)
+    0x758592, // DIM (117,133,146)
+    0x70C6CF, // LIME / BLUE (112,198,207)
+    0x4F97A3, // LIME_2 (79,151,163)
+    0x08161A, // LIME_INK (8,22,26)
+    0x8BAEC9, // CYAN (139,174,201)
+    0xE0AE69, // ORANGE (224,174,105)
+    0xE88287, // RED (232,130,135)
+    0xD3B87B, // YELLOW (211,184,123)
+    0xA6AEC0, // VIOLET (166,174,192)
+    0xE88287, // legacy RED alias
+];
+
+fn palette_index(key: u32) -> Option<usize> {
+    PALETTE_KEYS.iter().position(|k| *k == key)
+}
+
+fn theme_palette(theme: ThemeId) -> [u32; 20] {
+    match theme {
+        ThemeId::Crimson => [
+            0x0E0F16, // BG
+            0x13141D, // SIDEBAR
+            0x1B1C26, // PANEL
+            0x242632, // PANEL_2
+            0x12131D, // INSET
+            0x323747, // BORDER
+            0x4C5368, // BORDER_2
+            0xF7F3F6, // TEXT
+            0xDDD6DE, // TEXT_2
+            0xB1A9B7, // MUTED
+            0x8A8294, // DIM
+            0xF4606C, // LIME / BLUE -> coral red
+            0xBE3A4E, // LIME_2
+            0x18080E, // LIME_INK
+            0x5694EC, // CYAN -> blue
+            0xF2B660, // ORANGE
+            0xF07078, // RED
+            0xEBC770, // YELLOW
+            0xACA2E2, // VIOLET
+            0xF07078, // legacy RED alias
+        ],
+        ThemeId::Ember => [
+            0x110F13, // BG
+            0x171419, // SIDEBAR
+            0x201C20, // PANEL
+            0x2B262A, // PANEL_2
+            0x161318, // INSET
+            0x3A343B, // BORDER
+            0x575058, // BORDER_2
+            0xF8F4EE, // TEXT
+            0xE0D8CE, // TEXT_2
+            0xB7AC9E, // MUTED
+            0x928576, // DIM
+            0xF6943A, // LIME / BLUE -> ember orange
+            0xC26822, // LIME_2
+            0x1C0C04, // LIME_INK
+            0x5292EA, // CYAN -> blue
+            0xF6C05E, // ORANGE
+            0xF26E74, // RED
+            0xF2D076, // YELLOW
+            0xAFA0E0, // VIOLET
+            0xF26E74, // legacy RED alias
+        ],
+        ThemeId::Cool => PALETTE_KEYS,
+    }
+}
+
+fn rgb_to_hsv(rgb: u32) -> (f32, f32, f32) {
+    let r = ((rgb >> 16) & 0xFF) as f32 / 255.0;
+    let g = ((rgb >> 8) & 0xFF) as f32 / 255.0;
+    let b = (rgb & 0xFF) as f32 / 255.0;
+    let max = r.max(g).max(b);
+    let min = r.min(g).min(b);
+    let delta = max - min;
+    let h = if delta <= f32::EPSILON {
+        0.0
+    } else if (max - r).abs() < f32::EPSILON {
+        60.0 * (((g - b) / delta) % 6.0)
+    } else if (max - g).abs() < f32::EPSILON {
+        60.0 * (((b - r) / delta) + 2.0)
+    } else {
+        60.0 * (((r - g) / delta) + 4.0)
+    };
+    let h = if h < 0.0 { h + 360.0 } else { h };
+    let s = if max <= f32::EPSILON {
+        0.0
+    } else {
+        delta / max
+    };
+    (h, s, max)
+}
+
+fn hsv_to_rgb(h: f32, s: f32, v: f32) -> u32 {
+    let h = ((h % 360.0) + 360.0) % 360.0;
+    let c = v * s;
+    let x = c * (1.0 - ((h / 60.0) % 2.0 - 1.0).abs());
+    let m = v - c;
+    let (r, g, b) = match (h / 60.0) as u32 {
+        0 => (c, x, 0.0),
+        1 => (x, c, 0.0),
+        2 => (0.0, c, x),
+        3 => (0.0, x, c),
+        4 => (x, 0.0, c),
+        _ => (c, 0.0, x),
+    };
+    let to_u8 = |f: f32| ((f + m).clamp(0.0, 1.0) * 255.0).round() as u32;
+    (to_u8(r) << 16) | (to_u8(g) << 8) | to_u8(b)
+}
+
+fn hue_remap(key: u32, theme: ThemeId) -> u32 {
+    let (h, s, v) = rgb_to_hsv(key);
+    // Near-neutral or near-black colours (borders, shadows, disabled text)
+    // stay neutral so contrast and depth survive the palette change.
+    if s < 0.06 || v < 0.06 || s * v < 0.055 {
+        return key;
+    }
+    if (165.0..=199.0).contains(&h) && s >= 0.10 {
+        let hue = match theme {
+            ThemeId::Crimson => 356.0,
+            ThemeId::Ember => 26.0,
+            ThemeId::Cool => return key,
+        };
+        return hsv_to_rgb(hue, s, v);
+    }
+    if (199.0..=252.0).contains(&h) && s >= 0.10 {
+        // Secondary data colour (GPU/temperature graph washes) becomes blue.
+        return hsv_to_rgb(214.0, s, v);
+    }
+    key
+}
+
+#[cfg(test)]
+mod theme_tests {
+    use super::*;
+
+    #[test]
+    fn cool_theme_is_identity() {
+        for color in [LIME, CYAN, BG, a(LIME, 48), 0x123456] {
+            assert_eq!(remap_color(color, ThemeId::Cool), color);
+        }
+    }
+
+    #[test]
+    fn crimson_turns_primary_teal_into_red_and_keeps_alpha() {
+        let red = remap_color(LIME, ThemeId::Crimson);
+        assert_eq!(red & 0xFF00_0000, 0xFF00_0000);
+        let (r, g, b) = ((red >> 16) & 0xFF, (red >> 8) & 0xFF, red & 0xFF);
+        assert!(
+            r > 200 && g < 130 && b < 140,
+            "unexpected crimson {red:08X}"
+        );
+        let wash = remap_color(a(LIME, 30), ThemeId::Crimson);
+        assert_eq!(wash & 0xFF00_0000, 30 << 24);
+        assert_eq!(wash & 0x00FF_FFFF, red & 0x00FF_FFFF);
+    }
+
+    #[test]
+    fn ember_turns_primary_teal_into_orange() {
+        let orange = remap_color(LIME, ThemeId::Ember);
+        let (r, g, b) = ((orange >> 16) & 0xFF, (orange >> 8) & 0xFF, orange & 0xFF);
+        assert!(r > 200 && g > 110 && g < 190 && b < 120);
+    }
+
+    #[test]
+    fn gpu_secondary_becomes_blue_in_both_warm_themes() {
+        for theme in [ThemeId::Crimson, ThemeId::Ember] {
+            let blue = remap_color(CYAN, theme);
+            let (r, g, b) = ((blue >> 16) & 0xFF, (blue >> 8) & 0xFF, blue & 0xFF);
+            assert!(b > r + 60 && b >= g, "{theme:?} cyan -> {blue:08X}");
+        }
+    }
+
+    #[test]
+    fn neutral_dark_surfaces_keep_their_luminance() {
+        for theme in [ThemeId::Crimson, ThemeId::Ember] {
+            for key in [BG, SIDEBAR, PANEL, PANEL_2, INSET] {
+                let mapped = remap_color(key, theme) & 0x00FF_FFFF;
+                let before = rgb_to_hsv(key);
+                let after = rgb_to_hsv(mapped);
+                assert!((before.2 - after.2).abs() < 0.06, "luminance drifted");
+                assert!(after.2 < 0.35, "surface stayed dark");
+            }
+        }
+    }
+
+    #[test]
+    fn mixed_panel_wash_gets_the_theme_tint() {
+        let wash = super::super::gdi::mix(PANEL, LIME, 0.09);
+        let (h, _, _) = rgb_to_hsv(remap_color(wash, ThemeId::Ember) & 0x00FF_FFFF);
+        assert!(h < 45.0 || h > 340.0, "expected warm tint, got hue {h}");
+    }
+
+    #[test]
+    fn theme_cycle_and_parse_round_trip() {
+        for theme in ThemeId::ALL {
+            assert_eq!(ThemeId::parse(theme.key()), theme);
+            assert_eq!(ThemeId::parse(theme.next().key()), theme.next());
+        }
+        assert_eq!(ThemeId::Cool.next(), ThemeId::Crimson);
+        assert_eq!(ThemeId::Crimson.next(), ThemeId::Ember);
+        assert_eq!(ThemeId::Ember.next(), ThemeId::Cool);
+        assert_eq!(ThemeId::parse("红蓝"), ThemeId::Crimson);
+    }
+}
+
 pub const fn a(color: u32, alpha: u8) -> u32 {
     (color & 0x00FF_FFFF) | ((alpha as u32) << 24)
 }
@@ -102,7 +418,7 @@ pub fn scenario_meta(id: ScenarioId) -> ScenarioMeta {
             accent,
             soft,
             deep,
-            english: "NORMAL",
+            english: "BALANCED",
             index: "02",
             icon: Icon::Gauge,
         },
@@ -120,7 +436,7 @@ pub fn scenario_meta(id: ScenarioId) -> ScenarioMeta {
             accent,
             soft,
             deep,
-            english: "SMART",
+            english: "AUTO",
             index: "04",
             icon: Icon::Smart,
         },

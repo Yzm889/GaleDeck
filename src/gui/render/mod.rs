@@ -29,6 +29,9 @@ impl Area {
 
 impl App {
     pub(crate) fn render(&mut self, c: &mut Canvas) {
+        // The palette is applied at the Canvas boundary, so switching theme
+        // recolours every pixel on the next repaint without duplicating layouts.
+        theme::set_active_theme(theme::ThemeId::parse(&self.snap.theme));
         c.clear(BG);
         self.regions.clear();
         self.curve_plot = None;
@@ -115,9 +118,13 @@ impl App {
         self.region(refresh_x, 14.0, 34.0, 34.0, Hit::Refresh);
 
         let active = effective_scenario(&self.snap);
-        let mode = active
-            .map(|id| id.name().to_string())
-            .unwrap_or_else(|| "固件自管".into());
+        let mode = if self.snap.auto_enabled {
+            format!("自动 · {}", active.map(|id| id.name()).unwrap_or("均衡"))
+        } else {
+            active
+                .map(|id| id.name().to_string())
+                .unwrap_or_else(|| "固件自管".into())
+        };
         let mode_w = c.measure(&mode, 10.8, true, SANS) + 38.0;
         let mode_x = refresh_x - 14.0 - mode_w;
         c.fill_round(mode_x, 16.0, mode_w, 30.0, 6.0, a(LIME, 18));
@@ -140,9 +147,10 @@ impl App {
         };
         c.text(power, mode_x - 22.0, 23.0, 10.5, TEXT_2, false, SANS, RIGHT);
         let power_w = c.measure(power, 10.5, false, SANS);
+        let power_icon_x = mode_x - 22.0 - power_w - 16.0;
         icon(
             c,
-            mode_x - 22.0 - power_w - 16.0,
+            power_icon_x,
             31.0,
             7.0,
             if self.snap.system.on_ac { LIME } else { CYAN },
@@ -152,6 +160,43 @@ impl App {
                 Icon::Battery
             },
         );
+
+        // Palette switcher: cycles 冷钢蓝 → 赤焰蓝 → 熔橙蓝, persisted in config.
+        let theme_id = theme::ThemeId::parse(&self.snap.theme);
+        let theme_label = theme_id.name();
+        let theme_w = c.measure(theme_label, 10.2, true, SANS) + 44.0;
+        let theme_x = power_icon_x - 52.0 - theme_w;
+        let theme_hover = self.hover == Some(Hit::ThemeCycle);
+        c.fill_round(
+            theme_x,
+            16.0,
+            theme_w,
+            30.0,
+            6.0,
+            if theme_hover { PANEL_2 } else { SIDEBAR },
+        );
+        c.stroke_round(
+            theme_x + 0.5,
+            16.5,
+            theme_w - 1.0,
+            29.0,
+            6.0,
+            if theme_hover { a(LIME, 150) } else { BORDER },
+            1.0,
+        );
+        dot(c, theme_x + 13.0, 31.0, 3.4, LIME);
+        dot(c, theme_x + 23.0, 31.0, 3.4, CYAN);
+        c.text(
+            theme_label,
+            theme_x + 32.0,
+            22.0,
+            10.2,
+            if theme_hover { TEXT } else { TEXT_2 },
+            true,
+            SANS,
+            LEFT,
+        );
+        self.region(theme_x, 16.0, theme_w, 30.0, Hit::ThemeCycle);
     }
 
     /// Native-looking caption buttons for the custom frameless window. Their

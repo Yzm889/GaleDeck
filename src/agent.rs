@@ -2,8 +2,9 @@
 //! automation, rollback and CSV logging live here, never in the UI thread.
 
 use crate::backend::{compute_fan_targets, write_fan_group, Backend};
-use crate::config::{local_times, unix_ms, AppPaths, Config, Rollback};
+use crate::config::{local_times, normalize_theme, unix_ms, AppPaths, Config, Rollback};
 use crate::domain::*;
+use crate::policy::{decide_auto, AutoDecision, AutoInput, ControlMode, ThermalIntent};
 use crate::smart::{smart_demand, SmartController};
 use std::collections::VecDeque;
 use std::fs::{self, OpenOptions};
@@ -79,6 +80,8 @@ pub enum Command {
     SetTelemetry(bool),
     SetCloseToTray(bool),
     SetAutoDelay(u64),
+    /// Persist and apply a UI palette key (`cool`, `crimson`, `ember`).
+    SetTheme(String),
     AddGame {
         name: String,
     },
@@ -371,46 +374,89 @@ impl Agent {
                 return false;
             }
             Command::Tick => self.tick(),
+            Command::SetScenario(id) if id == ScenarioId::Smart => {
+                // The "自动" card is the visible entry to control mode Auto.
+                // It selects the first budget immediately using current telemetry;
+                // later context/thermal changes are debounced by auto_delay_ms.
+                let was_auto = self.cfg.auto_enabled;
+                self.cfg.auto_enabled = true;
+                self.last_rule_key = None;
+                self.pending_rule = None;
+                self.auto_pending = None;
+                if let Err(e) = self.save_cfg() {
+                    self.log(LogLevel::Warn, e);
+                }
+                if !was_auto {
+                    self.log(
+                        LogLevel::Action,
+                        format!(
+                            "已切换到自动模式：按负载、温度与电源在安静/均衡/性能间选择；手动点击任意模式会立即锁定，上下文稳定 {} ms 后切换",
+                            self.cfg.auto_delay_ms
+                        ),
+                    );
+                }
+                self.run_automation_immediate();
+                self.emit_snapshot();
+            }
             Command::SetScenario(id) => {
                 if id == ScenarioId::Custom {
                     self.log(LogLevel::Warn, "自定义场景由散热控制页的曲线/手动模式进入");
                 } else {
+                    let was_auto = self.cfg.auto_enabled;
+                    // Explicit manual choice is a hard lock: automatic policy
+                    // must not steal it back on a later context change.
+                    self.cfg.auto_enabled = false;
+                    self.last_rule_key = None;
+                    self.pending_rule = None;
+                    self.auto_pending = None;
                     match self.activate_scenario(id, "手动选择") {
                         Ok(()) => {
-                            // A deliberate manual choice wins over the current
-                            // automation context until power/game context changes.
-                            self.last_rule_key = self.current_rule_key();
-                            self.pending_rule = None;
-                            self.auto_pending = None;
+                            if was_auto {
+                                self.log(
+                                    LogLevel::Info,
+                                    format!("已手动锁定 {}，自动模式已关闭", id.name()),
+                                );
+                            }
                         }
                         Err(e) => self.log(LogLevel::Error, e),
+                    }
+                    if let Err(e) = self.save_cfg() {
+                        self.log(LogLevel::Warn, e);
                     }
                 }
                 self.emit_snapshot();
             }
             Command::SetFanMode(mode) => {
+                let was_auto = self.cfg.auto_enabled;
+                self.cfg.auto_enabled = false;
+                self.last_rule_key = None;
+                self.pending_rule = None;
+                self.auto_pending = None;
                 match self.activate_fan_mode(mode) {
                     Ok(()) => {
-                        self.last_rule_key = self.current_rule_key();
-                        self.pending_rule = None;
-                        self.auto_pending = None;
+                        if was_auto {
+                            self.log(LogLevel::Info, "已手动选择散热方式，自动模式已关闭");
+                        }
                     }
                     Err(e) => self.log(LogLevel::Error, e),
+                }
+                if let Err(e) = self.save_cfg() {
+                    self.log(LogLevel::Warn, e);
                 }
                 self.emit_snapshot();
             }
             Command::SetManualFans { cpu, gpu } => {
                 self.cfg.manual_cpu = cpu.clamp(MIN_USER_FAN, 100);
                 self.cfg.manual_gpu = gpu.clamp(MIN_USER_FAN, 100);
+                self.cfg.auto_enabled = false;
                 if let Err(e) = self.save_cfg() {
                     self.log(LogLevel::Warn, e);
                 }
+                self.last_rule_key = None;
+                self.pending_rule = None;
+                self.auto_pending = None;
                 if let Err(e) = self.activate_fan_mode(FanMode::Manual) {
                     self.log(LogLevel::Error, e);
-                } else {
-                    self.last_rule_key = self.current_rule_key();
-                    self.pending_rule = None;
-                    self.auto_pending = None;
                 }
                 self.emit_snapshot();
             }
@@ -447,14 +493,29 @@ impl Agent {
                     self.log(
                         LogLevel::Action,
                         format!(
-                            "自动托管已开启：游戏前台 → G 模式；离电 → 智能模式；插电日常 → 正常；上下文稳定 {} ms 后切换",
+                            "自动模式已开启：按负载/温度/电源上下文在安静、均衡、性能间选择；手动选择会立即锁定，上下文稳定 {} ms 后切换",
                             self.cfg.auto_delay_ms
                         ),
                     );
-                    // Re-arm so the next policy pass applies the current rule.
-                    self.run_automation();
+                    // Apply the first decision immediately so enabling Auto is
+                    // visible at once; later transitions keep the dwell timer.
+                    self.run_automation_immediate();
                 } else {
-                    self.log(LogLevel::Info, "自动托管已暂停，当前硬件状态保持不变");
+                    self.log(
+                        LogLevel::Info,
+                        "自动模式已关闭，当前硬件状态保持不变并转为手动锁定",
+                    );
+                }
+                self.emit_snapshot();
+            }
+            Command::SetTheme(theme) => {
+                let normalized = normalize_theme(&theme);
+                if self.cfg.theme != normalized {
+                    self.cfg.theme = normalized.clone();
+                    if let Err(e) = self.save_cfg() {
+                        self.log(LogLevel::Warn, e);
+                    }
+                    self.log(LogLevel::Info, format!("外观主题已切换：{normalized}"));
                 }
                 self.emit_snapshot();
             }
@@ -1365,54 +1426,123 @@ impl Agent {
             .cloned()
     }
 
+    fn policy_cpu_temp(&self) -> Option<f32> {
+        self.caps
+            .sensors
+            .iter()
+            .find(|s| {
+                let l = s.label.to_ascii_lowercase();
+                l.contains("cpu") || s.label.contains("处理器")
+            })
+            .and_then(|s| self.last_thermal.sensor(s.id))
+            .or_else(|| self.last_thermal.max_temp())
+    }
+
+    fn policy_gpu_temp(&self) -> Option<f32> {
+        self.caps
+            .sensors
+            .iter()
+            .find(|s| {
+                let l = s.label.to_ascii_lowercase();
+                l.contains("gpu") || l.contains("graphics") || s.label.contains("显卡")
+            })
+            .and_then(|s| self.last_thermal.sensor(s.id))
+            .or_else(|| self.last_system.gpu.as_ref().and_then(|g| g.temp_c))
+    }
+
+    fn auto_input(&self) -> AutoInput {
+        AutoInput {
+            on_ac: self.last_system.on_ac,
+            battery_pct: self.last_system.battery_pct,
+            game_in_foreground: self.game_in_foreground().is_some(),
+            cpu_temp_c: self.policy_cpu_temp(),
+            gpu_temp_c: self.policy_gpu_temp(),
+            cpu_load_pct: self.last_system.cpu_usage_pct,
+            gpu_load_pct: self.last_system.gpu.as_ref().and_then(|g| g.util_pct),
+            auto_game: self.cfg.auto_game,
+            auto_battery: self.cfg.auto_battery,
+        }
+    }
+
+    /// Intent the hardware is currently believed to be in, used for hysteresis.
+    /// Manual/Custom are deliberately mapped to Balanced for policy comparisons.
+    fn current_policy_intent(&self) -> ThermalIntent {
+        match self.active_scenario {
+            Some(ScenarioId::GMode) => ThermalIntent::Performance,
+            Some(ScenarioId::Quiet) => ThermalIntent::Quiet,
+            _ => ThermalIntent::Balanced,
+        }
+    }
+
+    fn auto_decision(&self) -> Option<AutoDecision> {
+        decide_auto(&self.auto_input(), self.current_policy_intent())
+    }
+
+    fn auto_aligned(&self, id: ScenarioId) -> bool {
+        self.active_scenario == Some(id)
+            && match id {
+                ScenarioId::GMode => self.fan_mode == FanMode::Extreme,
+                ScenarioId::Smart => self.fan_mode == FanMode::Adaptive,
+                _ => self.fan_mode == FanMode::Firmware,
+            }
+    }
+
     fn run_automation(&mut self) {
+        self.run_automation_with(false);
+    }
+
+    /// Used only when the user explicitly enables Auto / clicks the Auto card:
+    /// the first decision is applied without dwell so it is visible immediately.
+    fn run_automation_immediate(&mut self) {
+        self.run_automation_with(true);
+    }
+
+    fn run_automation_with(&mut self, immediate: bool) {
         if !self.cfg.auto_enabled {
             self.last_rule_key = None;
             self.pending_rule = None;
             self.auto_pending = None;
             return;
         }
-        let key = self.current_rule_key().unwrap_or_default();
-        if self.last_rule_key.as_deref() == Some(key.as_str()) {
+        let Some(decision) = self.auto_decision() else {
+            // No usable temperature yet, or the relevant rule is disabled.
+            // Never touch hardware from a missing-data state.
+            self.pending_rule = None;
+            self.auto_pending = None;
+            if immediate && self.active_scenario.is_none() {
+                if let Err(e) = self
+                    .activate_scenario(ScenarioId::Balanced, "自动模式：暂无温度读数，先使用均衡")
+                {
+                    self.log(LogLevel::Error, format!("自动模式初始化失败：{e}"));
+                }
+            }
+            return;
+        };
+        let id = decision.scenario;
+        let key = format!(
+            "{}|AUTO:{}",
+            self.current_rule_key().unwrap_or_default(),
+            id.key()
+        );
+        if self.last_rule_key.as_deref() == Some(key.as_str()) && self.auto_aligned(id) {
             self.pending_rule = None;
             self.auto_pending = None;
             return;
         }
-        let game = self.game_in_foreground();
-        let on_ac = self.last_system.on_ac;
-        let (desired, why) = if on_ac && game.is_some() {
-            (
-                Some(ScenarioId::GMode),
-                format!("检测到游戏 {} 在前台", game.unwrap_or_default()),
-            )
-        } else if !on_ac && self.cfg.auto_battery {
-            (Some(ScenarioId::Smart), "已切换为电池供电".to_string())
-        } else if on_ac {
-            (
-                Some(ScenarioId::Balanced),
-                "接通电源，回到日常状态".to_string(),
-            )
-        } else {
-            (None, String::new())
-        };
-        let Some(id) = desired else {
-            // The user disabled both relevant automatic rules. Observing a
-            // context change is not a reason to touch the hardware.
+        if self.auto_aligned(id) {
             self.last_rule_key = Some(key);
             self.pending_rule = None;
             self.auto_pending = None;
             return;
-        };
-        let aligned = self.active_scenario == Some(id)
-            && match id {
-                ScenarioId::GMode => self.fan_mode == FanMode::Extreme,
-                ScenarioId::Smart => self.fan_mode == FanMode::Adaptive,
-                _ => self.fan_mode == FanMode::Firmware,
-            };
-        if aligned {
+        }
+        let why = format!("自动模式：{}", decision.reason);
+        if immediate {
             self.last_rule_key = Some(key);
             self.pending_rule = None;
             self.auto_pending = None;
+            if let Err(e) = self.activate_scenario(id, &why) {
+                self.log(LogLevel::Error, format!("自动切换失败：{e}"));
+            }
             return;
         }
         let now = Instant::now();
@@ -1688,9 +1818,12 @@ impl Agent {
         );
         let imported_mode = imported.fan_mode;
         let imported_power = imported.power_tuning.clone().clamped();
+        let keep_theme = self.cfg.theme.clone();
         // This is an explicit user import: replace preferences, then apply the
-        // profile's tuning. Always re-clamp at the hardware boundary.
+        // profile's tuning. Always re-clamp at the hardware boundary. Appearance
+        // is local UI state and is not part of a tuning preset.
         self.cfg = imported;
+        self.cfg.theme = keep_theme;
         self.last_rule_key = None;
         self.pending_rule = None;
         self.auto_pending = None;
@@ -1940,6 +2073,12 @@ impl Agent {
             gpu: self.gpu.clone(),
             smart: self.smart_status.clone(),
             notice: None,
+            control_mode: if self.cfg.auto_enabled {
+                ControlMode::Auto
+            } else {
+                ControlMode::Manual
+            },
+            theme: self.cfg.theme.clone(),
         };
         let _ = self.tx.send(Event::Snapshot(Box::new(snap)));
     }
@@ -2081,12 +2220,14 @@ mod tests {
         cfg.curve = vec![31, 35, 49, 61, 80, 99];
         cfg.manual_cpu = 77;
         cfg.auto_enabled = true;
+        cfg.theme = "ember".into();
         cfg.power_tuning.epp_ac = 12;
         cfg.save(&paths).unwrap();
         let got = Config::load(&paths);
         assert_eq!(got.curve, cfg.curve);
         assert_eq!(got.manual_cpu, 77);
         assert!(got.auto_enabled);
+        assert_eq!(got.theme, "ember");
         assert_eq!(got.power_tuning.epp_ac, 12);
     }
 
@@ -2244,31 +2385,98 @@ mod tests {
         assert_eq!(a.active_scenario, Some(ScenarioId::GMode));
         assert_eq!(a.fan_mode, FanMode::Extreme);
 
-        // A deliberate in-context override is not stolen back on the next tick.
+        // A deliberate manual override hard-locks Manual mode: neither the next
+        // tick nor a later power/game context change may steal it back.
         a.handle(Command::SetScenario(ScenarioId::Quiet));
         assert_eq!(a.active_scenario, Some(ScenarioId::Quiet));
-        a.run_automation();
-        assert_eq!(a.active_scenario, Some(ScenarioId::Quiet));
-        assert_ne!(a.fan_mode, FanMode::Extreme);
-
-        // Leaving the game is a new context: it debounces, then returns to
-        // Balanced while on AC, and switches to Saver on battery.
+        assert!(!a.cfg.auto_enabled);
         a.last_system.foreground_exe = Some("galedeck.exe".into());
         a.run_automation();
         assert_eq!(a.active_scenario, Some(ScenarioId::Quiet));
-        if let Some((_, since)) = a.pending_rule.as_mut() {
-            *since = Instant::now() - Duration::from_millis(100);
-        }
-        a.run_automation();
-        assert_eq!(a.active_scenario, Some(ScenarioId::Balanced));
+        assert_ne!(a.fan_mode, FanMode::Extreme);
         a.last_system.on_ac = false;
         a.run_automation();
-        assert_eq!(a.active_scenario, Some(ScenarioId::Balanced));
+        assert_eq!(a.active_scenario, Some(ScenarioId::Quiet));
+
+        // Re-enabling Auto applies the current context immediately. On battery
+        // with light load it settles on Quiet, then debounces back to Balanced
+        // on AC and to G when a game returns to the foreground.
+        a.last_system.cpu_usage_pct = 15.0;
+        a.last_system.gpu = None;
+        a.handle(Command::SetAuto {
+            enabled: true,
+            game: true,
+            battery: true,
+        });
+        assert!(a.cfg.auto_enabled);
+        assert_eq!(a.active_scenario, Some(ScenarioId::Quiet));
+
+        a.last_system.on_ac = true;
+        a.run_automation();
         if let Some((_, since)) = a.pending_rule.as_mut() {
             *since = Instant::now() - Duration::from_millis(100);
         }
         a.run_automation();
-        assert_eq!(a.active_scenario, Some(ScenarioId::Smart));
+        assert_eq!(a.active_scenario, Some(ScenarioId::Balanced));
+
+        a.last_system.foreground_exe = Some("cyberpunk2077.exe".into());
+        a.run_automation();
+        if let Some((_, since)) = a.pending_rule.as_mut() {
+            *since = Instant::now() - Duration::from_millis(100);
+        }
+        a.run_automation();
+        assert_eq!(a.active_scenario, Some(ScenarioId::GMode));
+        assert_eq!(a.fan_mode, FanMode::Extreme);
+    }
+
+    #[test]
+    fn auto_card_enables_auto_mode_and_manual_choice_locks_it() {
+        let (mut a, _rx) = make_agent("auto-card-lock");
+        a.tick();
+        a.last_system.on_ac = true;
+        a.last_system.foreground_exe = Some("galedeck.exe".into());
+        a.last_system.cpu_usage_pct = 15.0;
+        a.last_system.gpu = None;
+        a.handle(Command::SetScenario(ScenarioId::Smart));
+        assert!(a.cfg.auto_enabled);
+        assert_eq!(a.active_scenario, Some(ScenarioId::Balanced));
+
+        // Manual scenario, fan mode and manual fan values each lock Auto off.
+        a.handle(Command::SetScenario(ScenarioId::Quiet));
+        assert!(!a.cfg.auto_enabled);
+        assert_eq!(a.active_scenario, Some(ScenarioId::Quiet));
+
+        a.handle(Command::SetScenario(ScenarioId::Smart));
+        assert!(a.cfg.auto_enabled);
+        a.handle(Command::SetFanMode(FanMode::Manual));
+        assert!(!a.cfg.auto_enabled);
+        assert_eq!(a.fan_mode, FanMode::Manual);
+
+        a.handle(Command::SetScenario(ScenarioId::Smart));
+        assert!(a.cfg.auto_enabled);
+        a.handle(Command::SetManualFans { cpu: 61, gpu: 59 });
+        assert!(!a.cfg.auto_enabled);
+        assert_eq!(a.fan_mode, FanMode::Manual);
+    }
+
+    #[test]
+    fn theme_command_persists_and_emits_snapshot() {
+        let (mut a, rx) = make_agent("theme-command");
+        a.handle(Command::SetTheme("红蓝".into()));
+        assert_eq!(a.cfg.theme, "crimson");
+        let mut saw = false;
+        while let Ok(ev) = rx.try_recv() {
+            if let Event::Snapshot(s) = ev {
+                saw = true;
+                assert_eq!(s.theme, "crimson");
+                assert_eq!(s.control_mode, ControlMode::Manual);
+            }
+        }
+        assert!(saw, "theme change must emit a snapshot");
+        a.handle(Command::SetTheme("ember".into()));
+        assert_eq!(a.cfg.theme, "ember");
+        a.handle(Command::SetTheme("unknown".into()));
+        assert_eq!(a.cfg.theme, "cool");
     }
 
     #[test]
