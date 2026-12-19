@@ -10,6 +10,8 @@ pub mod backend;
 pub mod config;
 pub mod domain;
 pub mod smart;
+#[cfg(windows)]
+pub mod tcc_probe;
 
 #[cfg(windows)]
 pub mod gui;

@@ -6,7 +6,7 @@
 
 当前基线：`v0.7.0`，原生 Rust + Win32/GDI+，37 项单元测试通过；真实后端原先硬依赖 `root\wmi:AWCCWmiMethodFunction`，TCC 尚未进入项目；已有 AWCC 桥接、G 模式双风扇保活、RPM 反馈核验、智能闭环、Windows 电源策略、NVML GPU 偏移、回滚与启动诊断。
 
-当前进度（2026-12-19）：**Phase 1 已完成**（`v0.7.0` 后首个改造提交，未改版本号）——真实后端去 AWCC 硬依赖、缺失 AWCC 时按能力降级启动、电源/GPU 路径保持可用、`doctor --json` 输出能力矩阵；默认 GUI 测试 40 项通过（36 lib + 4 main），并用 `GALEDECK_AWCC_SCRIPT` 指向不存在脚本验证了真实后端降级路径。Phase 2 只读 TCC 探测见下文。
+当前进度（2026-12-19）：**Phase 1、Phase 2 已完成**（仍在 `feat/unified-thermal-engine` 分支，尚未改版本号）——真实后端去 AWCC 硬依赖、缺失 AWCC 时按能力降级启动、电源/GPU 路径保持可用、`doctor --json` 输出能力矩阵；默认 GUI 测试 45 项通过（41 lib + 4 main），并用 `GALEDECK_AWCC_SCRIPT` 指向不存在脚本验证了真实后端降级路径。Phase 2 只读 TCC 探测结论见 `docs/TCC_PROBE_G15_5520.md`。
 
 ---
 
@@ -187,7 +187,7 @@ PolicyDecision {
 
 ### Phase 2：TCC 只读可行性探测（不写硬件，1 天）
 
-**状态：进行中（2026-12-19）** — 已通过只读 WMI 查询确认本机情况；探测命令与探测报告正在补充。
+**状态：已完成（2026-12-19）** — 新增 `galedeck tcc-probe [--json]` 只读探测命令，报告见 `docs/TCC_PROBE_G15_5520.md`。本机结论：`root\dcim\sysman` 未暴露 `DCIM_BIOSEnumeration` / `DCIM_ThermalInformation`，AWCC WMI 无独立 TCC 方法；未发现可安全运行时写入的 TCC 接口，不引入未签名内核驱动读 MSR。Phase 4 的 CPU 温度墙按本阶段约定走 Windows 电源/睿频上限兜底，TCC 仅保留诊断/未来机型扩展点；本次未写入任何硬件状态。
 
 **目标**：先弄清 G15 5520 的真实 TCC 接口，再决定是否进入运行时控制。
 

@@ -21,6 +21,7 @@ GaleDeck · 游匣性能中枢
                   [--screenshot PNG --exit-after-ms MS --demo-action NAME --demo-history N]
   galedeck status [--json]                 查看设备、温度、风扇、场景与电源状态
   galedeck doctor [--json]                 逐项自检固件接口、权限与遥测
+  galedeck tcc-probe [--json]              只读探测 TCC 接口（不写入任何硬件）
   galedeck scenario <quiet|balanced|gmode|smart|manual>   静音 / 正常 / G / 智能 / 手动
   galedeck fan firmware
   galedeck fan curve [--preset quiet|balanced|performance] [--duties a,b,c,d,e,f]  智能闭环
@@ -222,6 +223,7 @@ fn run() -> Result<(), String> {
         }
         "status" => cmd_status(&raw[1..]),
         "doctor" => cmd_doctor(&raw[1..]),
+        "tcc-probe" => cmd_tcc_probe(&raw[1..]),
         "scenario" => cmd_scenario(&raw[1..]),
         "fan" => cmd_fan(&raw[1..]),
         "power" => cmd_power(&raw[1..]),
@@ -1030,6 +1032,17 @@ fn cmd_doctor(args: &[String]) -> Result<(), String> {
     }
     for n in &c.notes {
         println!("  {n}");
+    }
+    Ok(())
+}
+
+fn cmd_tcc_probe(args: &[String]) -> Result<(), String> {
+    let opts = CliOptions::parse(args, &[], &[])?;
+    let report = galedeck::tcc_probe::run_read_only_probe()?;
+    if opts.json {
+        println!("{}", report.to_json());
+    } else {
+        print!("{}", report.to_text());
     }
     Ok(())
 }
