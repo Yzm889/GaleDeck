@@ -45,32 +45,163 @@ GaleDeck · 游匣性能中枢
 通用选项: --simulate 使用内置模拟后端; --data-dir DIR 指定配置与日志目录。
 不带子命令或首参数以 - 开头时启动原生图形界面。";
 
+#[cfg(any(feature = "windows-gui", test))]
+fn is_gui_invocation(args: &[String]) -> bool {
+    args.is_empty() || args[0] == "gui" || args[0].starts_with('-')
+}
+
+#[cfg(any(feature = "windows-gui", test))]
+fn should_offer_startup_retry(args: &[String]) -> bool {
+    is_gui_invocation(args)
+        && !args
+            .iter()
+            .any(|a| matches!(a.as_str(), "--simulate" | "--demo" | "--screenshot"))
+}
+
+#[cfg(any(feature = "windows-gui", test))]
+fn startup_error_text(
+    error: &str,
+    log_path: Option<&std::path::Path>,
+    offer_retry: bool,
+) -> String {
+    let log_note = match log_path {
+        Some(path) => format!(
+            "诊断日志已写入：\n{}\n同一目录下的 awcc-bridge-stderr.log 记录了 AWCC 桥接输出。",
+            path.display()
+        ),
+        None => "诊断日志写入失败（日志目录不可写）。".to_string(),
+    };
+    if offer_retry {
+        format!(
+            "GaleDeck 启动遇到问题：\n\n{error}\n\n{log_note}\n\n点击“重试”重新初始化硬件接口；点击“取消”退出。"
+        )
+    } else {
+        format!("GaleDeck 遇到问题：\n\n{error}\n\n{log_note}")
+    }
+}
+
+#[cfg(feature = "windows-gui")]
+fn append_startup_error_entry(
+    path: &std::path::Path,
+    date: &str,
+    time: &str,
+    version: &str,
+    exe: &str,
+    cwd: &str,
+    error: &str,
+) -> std::io::Result<()> {
+    use std::io::Write;
+    let entry = format!(
+        "[{date} {time}] GaleDeck {version}\n  exe: {exe}\n  cwd: {cwd}\n  error: {error}\n\n"
+    );
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)?;
+    file.write_all(entry.as_bytes())
+}
+
+#[cfg(feature = "windows-gui")]
+fn write_startup_error_log(error: &str) -> Option<std::path::PathBuf> {
+    use galedeck::config::{local_times, AppPaths};
+    let paths = AppPaths::default_dir();
+    std::fs::create_dir_all(paths.logs_dir()).ok()?;
+    let path = paths.startup_log();
+    let (date, time, _) = local_times();
+    let exe = std::env::current_exe()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|_| "<unknown>".into());
+    let cwd = std::env::current_dir()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|_| "<unknown>".into());
+    append_startup_error_entry(
+        &path,
+        &date,
+        &time,
+        env!("CARGO_PKG_VERSION"),
+        &exe,
+        &cwd,
+        error,
+    )
+    .ok()?;
+    Some(path)
+}
+
+#[cfg(feature = "windows-gui")]
+fn show_startup_error_dialog(
+    error: &str,
+    log_path: Option<&std::path::Path>,
+    offer_retry: bool,
+) -> bool {
+    use windows::core::PCWSTR;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        MessageBoxW, IDRETRY, MB_ICONERROR, MB_OK, MB_RETRYCANCEL,
+    };
+    let text: Vec<u16> = startup_error_text(error, log_path, offer_retry)
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let caption: Vec<u16> = "GaleDeck · 游匣性能中枢"
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let flags = if offer_retry {
+        MB_RETRYCANCEL | MB_ICONERROR
+    } else {
+        MB_OK | MB_ICONERROR
+    };
+    let result =
+        unsafe { MessageBoxW(None, PCWSTR(text.as_ptr()), PCWSTR(caption.as_ptr()), flags) };
+    offer_retry && result == IDRETRY
+}
+
+#[cfg(feature = "windows-gui")]
+fn show_plain_error_dialog(error: &str) {
+    use windows::core::PCWSTR;
+    use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
+    let text: Vec<u16> = format!("GaleDeck 遇到问题：\n\n{error}")
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let caption: Vec<u16> = "GaleDeck · 游匣性能中枢"
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    unsafe {
+        let _ = MessageBoxW(
+            None,
+            PCWSTR(text.as_ptr()),
+            PCWSTR(caption.as_ptr()),
+            MB_OK | MB_ICONERROR,
+        );
+    }
+}
+
 fn main() {
-    if let Err(e) = run() {
-        #[cfg(feature = "windows-gui")]
-        {
-            use windows::core::PCWSTR;
-            use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
-            let text: Vec<u16> = format!("GaleDeck 启动遇到问题：\n\n{e}\n\n若需查看详细输出，可使用同目录的 galedeck-cli.exe 或查看日志。")
-                .encode_utf16()
-                .chain(std::iter::once(0))
-                .collect();
-            let caption: Vec<u16> = "GaleDeck · 游匣性能中枢"
-                .encode_utf16()
-                .chain(std::iter::once(0))
-                .collect();
-            unsafe {
-                let _ = MessageBoxW(
-                    None,
-                    PCWSTR(text.as_ptr()),
-                    PCWSTR(caption.as_ptr()),
-                    MB_OK | MB_ICONERROR,
-                );
+    #[cfg(feature = "windows-gui")]
+    let raw: Vec<String> = std::env::args().skip(1).collect();
+    #[cfg(feature = "windows-gui")]
+    let gui_launch = is_gui_invocation(&raw);
+    #[cfg(feature = "windows-gui")]
+    let offer_retry = should_offer_startup_retry(&raw);
+    loop {
+        if let Err(e) = run() {
+            #[cfg(feature = "windows-gui")]
+            {
+                if gui_launch {
+                    let log_path = write_startup_error_log(&e);
+                    if show_startup_error_dialog(&e, log_path.as_deref(), offer_retry) {
+                        continue;
+                    }
+                } else {
+                    show_plain_error_dialog(&e);
+                }
             }
+            #[cfg(not(feature = "windows-gui"))]
+            eprintln!("GaleDeck: {e}");
+            std::process::exit(2);
         }
-        #[cfg(not(feature = "windows-gui"))]
-        eprintln!("GaleDeck: {e}");
-        std::process::exit(2);
+        return;
     }
 }
 
@@ -1340,5 +1471,92 @@ fn cmd_export(args: &[String]) -> Result<(), String> {
             .map(|l| l.message.clone())
             .collect();
         Err(format!("导出文件未生成。最近日志: {}", logs.join(" | ")))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    fn v(args: &[&str]) -> Vec<String> {
+        args.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn gui_launch_detection_matches_entry_rules() {
+        assert!(is_gui_invocation(&v(&[])));
+        assert!(is_gui_invocation(&v(&["gui"])));
+        assert!(is_gui_invocation(&v(&["--page", "cooling"])));
+        assert!(!is_gui_invocation(&v(&["doctor"])));
+        assert!(!is_gui_invocation(&v(&["status", "--json"])));
+    }
+
+    #[test]
+    fn retry_is_offered_only_for_interactive_gui_launches() {
+        assert!(should_offer_startup_retry(&v(&[])));
+        assert!(should_offer_startup_retry(&v(&["gui", "--page", "home"])));
+        assert!(!should_offer_startup_retry(&v(&["gui", "--simulate"])));
+        assert!(!should_offer_startup_retry(&v(&[
+            "--screenshot",
+            "shot.png"
+        ])));
+        assert!(!should_offer_startup_retry(&v(&["doctor"])));
+    }
+
+    #[test]
+    fn startup_error_text_contains_log_path_and_retry_action() {
+        let text = startup_error_text(
+            "AWCC 拒绝访问",
+            Some(Path::new(
+                r"C:\Users\me\AppData\Local\GaleDeck\logs\startup.log",
+            )),
+            true,
+        );
+        assert!(text.contains("AWCC 拒绝访问"));
+        assert!(text.contains("startup.log"));
+        assert!(text.contains("重试"));
+        assert!(text.contains("awcc-bridge-stderr.log"));
+
+        let no_retry = startup_error_text("bad", Some(Path::new("startup.log")), false);
+        assert!(!no_retry.contains("点击“重试”"));
+    }
+
+    #[cfg(feature = "windows-gui")]
+    #[test]
+    fn startup_log_appends_multiple_attempts_with_context() {
+        let path = std::env::temp_dir().join(format!(
+            "galedeck-startup-log-test-{}-{}.log",
+            std::process::id(),
+            unix_ms()
+        ));
+        let _ = std::fs::remove_file(&path);
+        append_startup_error_entry(
+            &path,
+            "2026-12-19",
+            "10:20:30",
+            "0.7.0",
+            r"C:\Apps\GaleDeck.exe",
+            r"C:\Users\me",
+            "AWCC Access denied",
+        )
+        .unwrap();
+        append_startup_error_entry(
+            &path,
+            "2026-12-19",
+            "10:21:00",
+            "0.7.0",
+            r"C:\Apps\GaleDeck.exe",
+            r"C:\Users\me",
+            "bridge exited",
+        )
+        .unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert!(text.contains("2026-12-19 10:20:30"));
+        assert!(text.contains("AWCC Access denied"));
+        assert!(text.contains("bridge exited"));
+        assert!(text.contains(r"exe: C:\Apps\GaleDeck.exe"));
+        assert_eq!(text.matches("GaleDeck 0.7.0").count(), 2);
     }
 }

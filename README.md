@@ -2,13 +2,13 @@
 
 面向 **戴尔游匣 G 系列** 笔记本的开源原生性能控制软件。GaleDeck 把固件热策略、双风扇控制、Windows 处理器电源策略和 **NVIDIA 驱动级 GPU 频率加速**放进同一个中文界面，并提供反馈核验、自动场景、托盘常驻、预设与回滚。
 
-> **v0.6.2 · 五种模式，统一图标，单实例保护**：静音、正常、G 模式、智能模式、手动模式。工程仪表界面采用石墨中性底色、单一钢蓝强调色与克制的状态色。v0.6.1 将同一枚工程仪表图标嵌入 EXE，并用于窗口、任务栏和系统托盘；v0.6.2 阻止重复启动多个 GUI，第二次启动会唤起已有窗口并明确提示已有实例在运行。
+> **v0.7.0 · 启动可诊断、可重试、可恢复**：交互式启动失败不再只有一句错误：详情写入 `logs\startup.log`，AWCC 桥接 stderr 留档到 `logs\awcc-bridge-stderr.log`，弹窗提供「重试 / 取消」；若上次异常退出或 CLI 修改后遗留 `rollback.ini`，启动时会提示一键交还固件基线。延续 v0.6.2 的五种模式、单实例保护与画面淡入动效。
 >
 > 智能模式不是换一条固定风扇曲线：它把温度曲线作为下限，用 CPU / GPU 负载提前增风，并在插电、持续高负载且温度有余量时申请高性能档；温度过高、负载下降或改用电池时自动回撤。**真机 CUDA 负载下已验证自动进入高性能档、驱动回读 +120 / +300 MHz，并在负载结束后自动还原。**
 
-![GaleDeck v0.6.0 五模式性能总览](docs/screenshots/home.png)
+![GaleDeck 五模式性能总览](docs/screenshots/home.png)
 
-*上图由 v0.6.0 模拟后端生成，用固定场景展示五卡版式，界面明确标注“模拟遥测 / 模拟后端”。真实硬件数据与实测见下文；真机实拍见 [实时智能调校截图](docs/screenshots/live-smart-high.png)。*
+*上图由模拟后端生成，用固定场景展示五卡版式，界面明确标注“模拟遥测 / 模拟后端”。真实硬件数据与实测见下文；真机实拍见 [实时智能调校截图](docs/screenshots/live-smart-high.png)。*
 
 原生 Rust + Win32 + GDI+，窗口程序约 **0.85 MB**。无 Electron、WebView2、.NET 桌面框架、内核驱动或 GaleDeck 系统服务。源码以 GPL-3.0-or-later 发布，Rust 侧仅依赖 `windows 0.62.2`；GPU 调频由系统 NVIDIA 驱动提供的 `nvml.dll` 完成，不附带厂商二进制。
 
@@ -92,6 +92,13 @@
 
 测试机 **Dell G15 5520，i7-12700H + RTX 3060 Laptop，Windows 11 26100，NVIDIA 驱动 621.47，BIOS 1.44.0**。以下为真实后端采集，不是界面模拟。
 
+### v0.7.0：启动诊断与异常恢复
+
+- 交互式启动失败时记录版本、EXE 路径、工作目录与错误文本到 `%LOCALAPPDATA%\GaleDeck\logs\startup.log`；弹窗改为「重试 / 取消」，重试在当前进程内重新执行完整启动流程（后端初始化、单实例检查与窗口创建）。
+- PowerShell AWCC 桥接的 stderr 不再丢弃：每次连接前追加时间戳标记，脚本初始化或 CLR 报错会进入同目录的 `awcc-bridge-stderr.log`，与原有 6 次退避重试配合定位 `Access denied`。
+- 非模拟、非截图模式的 GUI 启动若检测到可解析的 `rollback.ini`，弹出原生确认框说明上次接管可能尚未交还；选择「是」立即向 Worker 发送 `Restore`，选择「否」保持现状并稍后手动恢复。
+- Release 构建与单元测试覆盖上述启动参数判定、错误文案、日志追加、日志目录创建与恢复提示开关；完整统计见下文「构建与测试」。
+
 ### v0.6.2：单实例保护与重复启动提示
 
 - Release GUI 在真实后端、真实遥测下启动后最小化；再次启动同一 EXE，原实例从最小化恢复，第二个进程进入等待状态并显示标题为「GaleDeck · 已有实例在运行」的系统提示。窗口文字核对为「GaleDeck 已经在运行，无需重复启动。」并说明本次启动已取消，避免多个实例同时控制风扇与显卡。
@@ -156,7 +163,7 @@
 
 ## 快速开始
 
-1. 从 [Releases](https://github.com/Yzm889/GaleDeck/releases/latest) 下载 v0.6.1 独立版 `GaleDeck.exe`（约 0.85 MB），放到任意普通可写目录；无需安装或附带文件。
+1. 从 [Releases](https://github.com/Yzm889/GaleDeck/releases/latest) 下载 v0.7.0 独立版 `GaleDeck.exe`（约 0.9 MB），放到任意普通可写目录；无需安装或附带文件。
 2. 直接双击 `GaleDeck.exe`，需要硬件写入时请求原生 UAC。只体验界面可运行 `GaleDeck.exe --simulate`，不请求提权也不写硬件。
 3. 发行 GUI 为 Windows 图形子系统，AWCC 桥接脚本编译进 EXE，通过系统 Windows PowerShell 5.1 的 `System.Management` 在内存中隐藏运行；无需可见控制台、Python 或 .NET SDK。
 4. 首次先看「诊断与日志」。静音 / 正常用于验证固件档位；G 会同时应用激进 CPU 策略、双风扇 100% 与 GPU 偏移；智能模式从日常档起步，在高负载且热余量足够时自动升级。建议先关闭其他厂商超频 / 调优模块，避免互相覆盖。
@@ -213,10 +220,12 @@ CLI 是短生命周期控制 / 诊断客户端：`scenario smart` 会立即进�
 | `rollback.ini` | 首次改写前捕获的 profile、各扇 boost、CPU 策略与 GPU 原始偏移；成功恢复后清除 |
 | `telemetry\telemetry-YYYY-MM-DD.csv` | 按日追加的实时遥测；关闭记录开关可停 |
 | `exports\galedeck-cli-*.csv` | `export` 导出；GUI 本次会话 CSV 走保存对话框 |
+| `logs\startup.log` | GUI 启动失败诊断：时间、版本、EXE 路径、工作目录与错误文本，按次追加 |
+| `logs\awcc-bridge-stderr.log` | PowerShell AWCC 桥接的 stderr 与每次连接尝试标记，用于排查初始化失败 |
 
 - 旧 v4 配置可读；`fan_mode=curve` 与 `curve_name=均衡` 自动按智能闭环 / 正常曲线理解，保存后写回新名称。恢复的是 GaleDeck 首次接管前的基线，不是出厂重置。
 - **X 隐藏**时 Agent、保活、智能闭环与 GPU 偏移都继续；**托盘退出**会排队 `QuitGracefully`，恢复基线、报告 `Stopped` 后销毁窗口，3 秒兜底。
-- 强制结束、断电、蓝屏或系统挂起不能执行恢复；硬件或驱动可能保留最后值。重新启动 GaleDeck 可用 `rollback` / 恢复接管前状态，或 `galedeck-cli.exe gpu off` 交还 GPU 原始偏移。退出后的高转速可能只是机械惯性。
+- 强制结束、断电、蓝屏或系统挂起不能自动执行恢复；硬件或驱动可能保留最后值。下次以交互方式启动 GUI 且仍存在有效 `rollback.ini` 时，会弹出「发现未恢复的硬件状态」提示：选「是」立即交还热策略、风扇、CPU 电源与 GPU 偏移基线，选「否」保留现状。也可在任何时候用 `rollback` / 界面「恢复接管前状态」，或 `galedeck-cli.exe gpu off` 只交还 GPU 原始偏移。退出后的高转速可能只是机械惯性。
 
 ## 构建与测试
 
@@ -224,7 +233,8 @@ Windows 10/11 x64、Rust 1.82+、MSVC Build Tools；验证环境 Rust 1.100.1，
 
 ```powershell
 cargo fmt --check
-cargo test --release --offline --no-default-features   # 22 passed
+cargo test --release --offline --no-default-features   # CLI 特性测试
+cargo test --release --offline                         # 默认 GUI 特性，含启动与恢复提示测试
 cargo build --release --offline                        # 默认 GUI，windows 子系统
 Copy-Item target\release\galedeck.exe dist\GaleDeck\galedeck.exe -Force
 cargo build --release --offline --no-default-features  # 控制台 CLI
@@ -233,9 +243,11 @@ cargo build --release --offline                        # 再构建默认 GUI 为
 Copy-Item target\release\galedeck.exe dist\GaleDeck\GaleDeck.exe -Force
 ```
 
+GitHub Actions 工作流 `.github/workflows/windows.yml` 在 `windows-latest` 上执行 `cargo fmt --check`、GUI / CLI 两套 `cargo test --release --locked` 与 Release 构建，并上传 `GaleDeck.exe`、`galedeck-cli.exe` 及 ZIP 包作为 Artifact。版本变更记录见 [CHANGELOG.md](CHANGELOG.md)。
+
 两种构建共用目标文件名，每次构建后立即复制命名。`src/backend/awcc_bridge.ps1` 通过 `include_str!` 内嵌；`GALEDECK_AWCC_SCRIPT` 只给显式测试覆盖。完整 ZIP 带 GUI、CLI、脚本源副本、许可证、README、截图与协议。
 
-Release 验证覆盖五场景映射与旧配置兼容、曲线边界、92°C 失效安全、配置往返、CPU 范围、Worker 顺序与 CSV、内嵌桥、G 双路周期重写与漂移取回、RPM 阈值、自动防抖与手动优先、预设导出导入及坏文件拒绝、GPU 生命周期与越界拒绝；v0.5 新增智能闭环的负载前馈 / 缓降 / 曲线下限、进入退出滞回、电池不升级、高温回撤与重新确认，以及智能模式真实应用并释放 GPU 偏移的 Agent 生命周期测试。v0.6.2 在保留全部 20 项既有测试的基础上，新增单实例互斥量的拒绝 / 释放后重获取测试与重复启动提示文案测试，共 22 项。另有真机 CLI、GUI 截图、托盘退出、独立 NVML 回读、CUDA 基准，以及真实后端下重复启动、最小化恢复、第二个进程退出和释放后重新启动的黑盒验收。
+Release 验证覆盖五场景映射与旧配置兼容、曲线边界、92°C 失效安全、配置往返、CPU 范围、Worker 顺序与 CSV、内嵌桥、G 双路周期重写与漂移取回、RPM 阈值、自动防抖与手动优先、预设导出导入及坏文件拒绝、GPU 生命周期与越界拒绝；v0.5 新增智能闭环的负载前馈 / 缓降 / 曲线下限、进入退出滞回、电池不升级、高温回撤与重新确认，以及智能模式真实应用并释放 GPU 偏移的 Agent 生命周期测试；v0.6.2 新增单实例互斥量拒绝 / 释放后重获取与重复启动提示测试；v0.7.0 新增启动参数判定、启动失败文案、启动日志追加、日志目录创建、AWCC 启动退避与遗留回滚提示开关等测试，合计 **37 项**。另有真机 CLI、GUI 截图、托盘退出、独立 NVML 回读、CUDA 基准，以及真实后端下重复启动、最小化恢复、第二个进程退出和释放后重新启动的黑盒验收。
 
 ## 架构
 
@@ -269,6 +281,7 @@ Agent 单硬件线程 · 状态机 + 配置/预设/遥测 + 基线回滚
 - G 目标持续 100%，但厂商闭环可能令实际 RPM 随负载 / 固件不同；核验是提速反馈阈值，不保证每台机器始终精确 4800 RPM。G 不因温度降速；高负载请监控温度与噪声。
 - 自动规则、托盘保活、智能闭环与温度保护仅在 Agent 正常运行时有效；OS 挂起、进程被杀、固件失灵或安全软件拦截可使保证失效。92°C 保护与缺失温度回退不适用于 G 的主动满转策略，G 本身即持续满转。
 - 单实例保护只针对 GUI，按当前 Windows 登录会话隔离；有意同时运行的命令行控制与脚本不受影响。提示框出现时，重复进程只等待用户确认，不参与风扇、CPU 或 GPU 控制。
+- 启动诊断日志为追加写入，当前不自动轮转或上传；`--simulate` 与 `--screenshot` 不显示恢复提示或阻塞式弹窗，避免自动化被卡住。重试 AWCC 只覆盖启动阶段，运行中桥接意外退出的自动重建留待后续版本。
 - Windows 电源设置与厂商工具可能互相覆盖；CPU / GPU 指标口径与任务管理器可能略异，GPU 功耗遥测来自 `nvidia-smi`。CPU 纯重载实测说明 Windows 默认激进调度已能自动维持高频，电源调校的实际吞吐收益依设备与负载而变。
 - 跨更大范围型号矩阵、代码签名证书、安装器、云同步不在当前范围。Windows 对自己的 UAC 安全桌面负责，第三方程序无法绘制或隐藏它。
 

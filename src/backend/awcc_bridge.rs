@@ -6,7 +6,9 @@
 //! long-lived PowerShell process owns that proxy; every AWCC read/write goes
 //! through it. Other telemetry and power settings stay entirely native.
 
+use crate::config::{local_times, AppPaths};
 use std::ffi::OsString;
+use std::fs::OpenOptions;
 use std::io::{BufRead, BufReader, Write};
 use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
@@ -46,6 +48,28 @@ fn encode_powershell(command: &str) -> String {
     out
 }
 
+fn open_bridge_stderr() -> Stdio {
+    let paths = AppPaths::default_dir();
+    if std::fs::create_dir_all(paths.logs_dir()).is_ok() {
+        if let Ok(mut file) = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(paths.bridge_stderr_log())
+        {
+            let (date, time, _) = local_times();
+            let _ = writeln!(
+                file,
+                "[{date} {time}] GaleDeck {} bridge connect attempt (pid {})",
+                env!("CARGO_PKG_VERSION"),
+                std::process::id()
+            );
+            let _ = file.flush();
+            return Stdio::from(file);
+        }
+    }
+    Stdio::null()
+}
+
 pub struct AwccBridge {
     child: Child,
     stdin: ChildStdin,
@@ -80,7 +104,7 @@ impl AwccBridge {
         let mut child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(open_bridge_stderr())
             .creation_flags(CREATE_NO_WINDOW)
             .spawn()
             .map_err(|e| format!("启动 AWCC WMI 桥接失败：{e}"))?;

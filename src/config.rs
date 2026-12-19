@@ -34,10 +34,22 @@ impl AppPaths {
     pub fn exports_dir(&self) -> PathBuf {
         self.base.join("exports")
     }
+    pub fn logs_dir(&self) -> PathBuf {
+        self.base.join("logs")
+    }
+    /// Persistent diagnosis log for GUI startup failures.
+    pub fn startup_log(&self) -> PathBuf {
+        self.logs_dir().join("startup.log")
+    }
+    /// Stderr captured from the PowerShell AWCC bridge across startup attempts.
+    pub fn bridge_stderr_log(&self) -> PathBuf {
+        self.logs_dir().join("awcc-bridge-stderr.log")
+    }
     pub fn ensure(&self) -> std::io::Result<()> {
         fs::create_dir_all(&self.base)?;
         fs::create_dir_all(self.telemetry_dir())?;
         fs::create_dir_all(self.exports_dir())?;
+        fs::create_dir_all(self.logs_dir())?;
         Ok(())
     }
 }
@@ -518,5 +530,23 @@ mod tests {
         assert!(current.gpu_tuning);
         assert_eq!(current.gpu_core_mhz, GPU_DEFAULT_CORE_MHZ);
         assert_eq!(current.gpu_mem_mhz, GPU_DEFAULT_MEM_MHZ);
+    }
+
+    #[test]
+    fn ensure_creates_dedicated_logs_directory() {
+        let base = std::env::temp_dir().join(format!(
+            "galedeck-paths-test-{}-{}",
+            std::process::id(),
+            unix_ms()
+        ));
+        let paths = AppPaths::from_base(base.clone());
+        paths.ensure().unwrap();
+        assert!(paths.logs_dir().is_dir());
+        assert_eq!(paths.startup_log(), paths.logs_dir().join("startup.log"));
+        assert_eq!(
+            paths.bridge_stderr_log(),
+            paths.logs_dir().join("awcc-bridge-stderr.log")
+        );
+        let _ = fs::remove_dir_all(base);
     }
 }

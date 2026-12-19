@@ -4,7 +4,7 @@ use super::args::GuiArgs;
 use super::gdi::Canvas;
 use crate::agent::{spawn_worker, Command, Event, WorkerHandle};
 use crate::backend::{Backend, MockBackend, RealBackend};
-use crate::config::AppPaths;
+use crate::config::{AppPaths, Rollback};
 use crate::domain::*;
 use std::collections::VecDeque;
 use std::ffi::c_void;
@@ -1763,6 +1763,33 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
     }
 }
 
+fn should_prompt_pending_restore(simulate: bool, screenshot: bool, has_rollback: bool) -> bool {
+    !simulate && !screenshot && has_rollback
+}
+
+fn confirm_restore_pending_rollback() -> bool {
+    let text: Vec<u16> = "检测到上一次接管尚未交还的硬件基线。\n\n\
+        可能原因：GaleDeck 上次异常退出，或命令行客户端曾修改风扇、CPU 电源或 GPU 偏移。\n\n\
+        选择“是”立即恢复接管前的热策略、风扇、电源与 GPU 偏移；\n\
+        选择“否”保留当前状态，稍后可在界面中手动恢复。"
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let caption: Vec<u16> = "GaleDeck · 发现未恢复的硬件状态"
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let result = unsafe {
+        MessageBoxW(
+            None,
+            PCWSTR(text.as_ptr()),
+            PCWSTR(caption.as_ptr()),
+            MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2,
+        )
+    };
+    result == IDYES
+}
+
 pub fn run(args: GuiArgs) -> Result<(), String> {
     let simulate = args.simulate;
     // Opt into per-monitor DPI awareness *before* creating any window or
@@ -1771,11 +1798,6 @@ pub fn run(args: GuiArgs) -> Result<(), String> {
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     }
-    let backend: Box<dyn Backend> = if simulate {
-        Box::new(MockBackend::new())
-    } else {
-        Box::new(RealBackend::new()?)
-    };
     let paths = if let Some(dir) = &args.data_dir {
         AppPaths::from_base(dir.clone())
     } else if simulate {
@@ -1785,7 +1807,20 @@ pub fn run(args: GuiArgs) -> Result<(), String> {
     } else {
         AppPaths::default_dir()
     };
+    let pending_rollback = should_prompt_pending_restore(
+        simulate,
+        args.screenshot.is_some(),
+        Rollback::load(&paths).is_some(),
+    );
+    let backend: Box<dyn Backend> = if simulate {
+        Box::new(MockBackend::new())
+    } else {
+        Box::new(RealBackend::new()?)
+    };
     let worker = spawn_worker(backend, paths.clone());
+    if pending_rollback && confirm_restore_pending_rollback() {
+        let _ = worker.send(Command::Restore);
+    }
     unsafe {
         let hinstance = GetModuleHandleW(None).map_err(|e| format!("GetModuleHandleW: {e}"))?;
         let class_name: Vec<u16> = "GaleDeckNativeWindow"
@@ -1905,4 +1940,17 @@ pub fn run(args: GuiArgs) -> Result<(), String> {
         drop(app);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod startup_tests {
+    use super::should_prompt_pending_restore;
+
+    #[test]
+    fn restore_prompt_is_reserved_for_interactive_launches_with_rollback() {
+        assert!(should_prompt_pending_restore(false, false, true));
+        assert!(!should_prompt_pending_restore(false, false, false));
+        assert!(!should_prompt_pending_restore(true, false, true));
+        assert!(!should_prompt_pending_restore(false, true, true));
+    }
 }
