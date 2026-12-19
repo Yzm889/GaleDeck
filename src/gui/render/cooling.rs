@@ -56,13 +56,13 @@ pub fn render(app: &mut App, c: &mut Canvas, area: Area) {
     if mode == FanMode::Extreme {
         if let Some(alert) = app.snap.fan_alert.clone() {
             let ay = top_y + mode_h + 6.0;
-            c.fill_round(area.x, ay, area.w, 30.0, 9.0, a(RED, 25));
+            c.fill_round(area.x, ay, area.w, 30.0, RADIUS_CONTROL, a(RED, 25));
             c.stroke_round(
                 area.x + 0.5,
                 ay + 0.5,
                 area.w - 1.0,
                 29.0,
-                9.0,
+                RADIUS_CONTROL,
                 a(RED, 105),
                 1.0,
             );

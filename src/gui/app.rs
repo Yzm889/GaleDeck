@@ -12,6 +12,9 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{GetLastError, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Graphics::Dwm::{
+    DwmSetWindowAttribute, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
+};
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, EndPaint, GetMonitorInfoW, InvalidateRect, MonitorFromWindow, UpdateWindow, HBRUSH,
     MONITORINFO, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY, PAINTSTRUCT,
@@ -416,11 +419,7 @@ impl App {
     }
 
     fn hit_at(&self, x: f32, y: f32) -> Option<Region> {
-        self.regions
-            .iter()
-            .rev()
-            .find(|r| x >= r.x && x <= r.x + r.w && y >= r.y && y <= r.y + r.h)
-            .cloned()
+        region_at(&self.regions, x, y)
     }
 
     pub(crate) fn toast(&mut self, msg: impl Into<String>, level: LogLevel) {
@@ -940,6 +939,7 @@ impl App {
                 let next = super::theme::ThemeId::parse(&self.snap.theme).next();
                 self.send(Command::SetTheme(next.key().to_string()));
                 self.toast(format!("外观主题：{}", next.name()), LogLevel::Action);
+                self.invalidate();
             }
             Hit::Restore => {
                 self.send(Command::Restore);
@@ -1550,13 +1550,11 @@ impl App {
             }
             let cx = sx - rc.left;
             let cy = sy - rc.top;
-            let title_h = (58.0 * self.scale).round() as i32;
-            let left_reserved = (250.0 * self.scale).round() as i32;
-            let right_reserved = (220.0 * self.scale).round() as i32;
-            if cy < title_h
-                && cx > left_reserved
-                && cx < rc.right - rc.left - right_reserved
-                && self.drag.is_none()
+            let local_x = cx as f32 / self.scale;
+            let local_y = cy as f32 / self.scale;
+            let window_w = (rc.right - rc.left) as f32 / self.scale;
+            if self.drag.is_none()
+                && is_caption_drag_point(&self.regions, local_x, local_y, window_w)
             {
                 return LRESULT(2);
             }
@@ -1643,6 +1641,27 @@ fn drag_of(hit: Hit) -> Option<SliderId> {
     } else {
         None
     }
+}
+
+const TITLE_DRAG_HEIGHT: f32 = 58.0;
+const TITLE_DRAG_LEFT_RESERVED: f32 = 250.0;
+const TITLE_DRAG_RIGHT_RESERVED: f32 = 220.0;
+
+fn region_at(regions: &[Region], x: f32, y: f32) -> Option<Region> {
+    regions
+        .iter()
+        .rev()
+        .find(|r| x >= r.x && x <= r.x + r.w && y >= r.y && y <= r.y + r.h)
+        .cloned()
+}
+
+fn is_caption_drag_point(regions: &[Region], x: f32, y: f32, window_w: f32) -> bool {
+    if region_at(regions, x, y).is_some() {
+        return false;
+    }
+    y < TITLE_DRAG_HEIGHT
+        && x > TITLE_DRAG_LEFT_RESERVED
+        && x < window_w - TITLE_DRAG_RIGHT_RESERVED
 }
 
 fn curve_name_for(curve: &[u8]) -> String {
@@ -2006,6 +2025,15 @@ pub fn run(args: GuiArgs) -> Result<(), String> {
         };
         let mut app = Box::from_raw(raw);
         app.hwnd = hwnd;
+        // Windows 11 DWM rounds the frameless window to match the rounded
+        // cards inside. Older systems simply ignore the unknown attribute.
+        let corner = DWMWCP_ROUND;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            &corner as *const _ as *const c_void,
+            std::mem::size_of_val(&corner) as u32,
+        );
         // Screenshot mode is deliberately hidden: documentation and automated
         // visual checks must never steal focus or rearrange the user's desktop.
         if args.screenshot.is_none() {
@@ -2040,5 +2068,32 @@ mod startup_tests {
         assert!(!should_prompt_pending_restore(false, false, false));
         assert!(!should_prompt_pending_restore(true, false, true));
         assert!(!should_prompt_pending_restore(false, true, true));
+    }
+
+    #[test]
+    fn topbar_action_is_client_not_caption_drag() {
+        let regions = vec![super::Region {
+            x: 520.0,
+            y: 16.0,
+            w: 96.0,
+            h: 30.0,
+            hit: super::Hit::ThemeCycle,
+        }];
+        assert!(!super::is_caption_drag_point(&regions, 560.0, 30.0, 1120.0));
+        // Empty titlebar space remains draggable, and the sidebar remains interactive.
+        assert!(super::is_caption_drag_point(&regions, 700.0, 30.0, 1120.0));
+        assert!(!super::is_caption_drag_point(&regions, 120.0, 30.0, 1120.0));
+    }
+
+    #[test]
+    fn page_regions_below_titlebar_do_not_block_dragging() {
+        let regions = vec![super::Region {
+            x: 520.0,
+            y: 160.0,
+            w: 200.0,
+            h: 80.0,
+            hit: super::Hit::Refresh,
+        }];
+        assert!(super::is_caption_drag_point(&regions, 560.0, 30.0, 1120.0));
     }
 }

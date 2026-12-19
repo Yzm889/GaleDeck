@@ -95,7 +95,7 @@ impl App {
             14.0,
             34.0,
             34.0,
-            7.0,
+            RADIUS_CONTROL,
             if refresh_hover { PANEL_2 } else { SIDEBAR },
         );
         c.stroke_round(
@@ -103,7 +103,7 @@ impl App {
             14.5,
             33.0,
             33.0,
-            7.0,
+            RADIUS_CONTROL,
             if refresh_hover { a(LIME, 150) } else { BORDER },
             1.0,
         );
@@ -127,13 +127,13 @@ impl App {
         };
         let mode_w = c.measure(&mode, 10.8, true, SANS) + 38.0;
         let mode_x = refresh_x - 14.0 - mode_w;
-        c.fill_round(mode_x, 16.0, mode_w, 30.0, 6.0, a(LIME, 18));
+        c.fill_round(mode_x, 16.0, mode_w, 30.0, RADIUS_CONTROL, a(LIME, 18));
         c.stroke_round(
             mode_x + 0.5,
             16.5,
             mode_w - 1.0,
             29.0,
-            6.0,
+            RADIUS_CONTROL,
             a(LIME, 80),
             1.0,
         );
@@ -172,7 +172,7 @@ impl App {
             16.0,
             theme_w,
             30.0,
-            6.0,
+            RADIUS_CONTROL,
             if theme_hover { PANEL_2 } else { SIDEBAR },
         );
         c.stroke_round(
@@ -180,7 +180,7 @@ impl App {
             16.5,
             theme_w - 1.0,
             29.0,
-            6.0,
+            RADIUS_CONTROL,
             if theme_hover { a(LIME, 150) } else { BORDER },
             1.0,
         );
@@ -224,8 +224,16 @@ impl App {
             } else {
                 (rgb(20, 25, 30), rgb(48, 56, 65), TEXT_2)
             };
-            c.fill_round(x, top, bw, bh, 9.0, bg);
-            c.stroke_round(x + 0.5, top + 0.5, bw - 1.0, bh - 1.0, 9.0, border, 1.0);
+            c.fill_round(x, top, bw, bh, RADIUS_CONTROL, bg);
+            c.stroke_round(
+                x + 0.5,
+                top + 0.5,
+                bw - 1.0,
+                bh - 1.0,
+                RADIUS_CONTROL,
+                border,
+                1.0,
+            );
             let (cx, cy) = (x + bw / 2.0, top + bh / 2.0);
             match *hit {
                 Hit::WinMin => {
@@ -474,13 +482,20 @@ impl App {
             1.0
         };
         if active {
-            c.fill_round(x, y, w, h, 6.0, a(LIME, (30.0 * active_enter) as u8));
+            c.fill_round(
+                x,
+                y,
+                w,
+                h,
+                RADIUS_CONTROL,
+                a(LIME, (30.0 * active_enter) as u8),
+            );
             c.stroke_round(
                 x + 0.5,
                 y + 0.5,
                 w - 1.0,
                 h - 1.0,
-                6.0,
+                RADIUS_CONTROL,
                 a(LIME, (95.0 * active_enter) as u8),
                 1.0,
             );
@@ -493,7 +508,7 @@ impl App {
                 a(LIME, (255.0 * active_enter) as u8),
             );
         } else if hovered {
-            c.fill_round(x, y, w, h, 6.0, PANEL);
+            c.fill_round(x, y, w, h, RADIUS_CONTROL, PANEL);
         }
         let fg = if active {
             a(LIME, (255.0 * active_enter) as u8)

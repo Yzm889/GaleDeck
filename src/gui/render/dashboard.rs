@@ -92,13 +92,13 @@ fn draw_scenario_rail(app: &mut App, c: &mut Canvas, x: f32, y: f32, w: f32, h: 
         } else {
             PANEL
         };
-        c.fill_round(bx, y, cw, h, 8.0, bg);
+        c.fill_round(bx, y, cw, h, RADIUS_CARD, bg);
         c.stroke_round(
             bx + 0.5,
             y + 0.5,
             cw - 1.0,
             h - 1.0,
-            8.0,
+            RADIUS_CARD,
             if is_active {
                 a(meta.accent, 190)
             } else if hovered {
@@ -109,7 +109,7 @@ fn draw_scenario_rail(app: &mut App, c: &mut Canvas, x: f32, y: f32, w: f32, h: 
             if is_active { 1.25 } else { 1.0 },
         );
         if is_active {
-            c.fill_round(bx + 14.0, y, cw - 28.0, 2.0, 1.0, meta.accent);
+            c.fill_round(bx + 20.0, y + 1.0, cw - 40.0, 2.0, 1.0, meta.accent);
         }
         badge(
             c,
@@ -207,13 +207,21 @@ fn draw_hero(app: &mut App, c: &mut Canvas, x: f32, y: f32, w: f32, h: f32, comp
         index: "--",
         icon: Icon::Shield,
     });
-    c.fill_round_v(x, y, w, h, 8.0, mix(PANEL, meta.accent, 0.075), PANEL);
+    c.fill_round_v(
+        x,
+        y,
+        w,
+        h,
+        RADIUS_CARD,
+        mix(PANEL, meta.accent, 0.075),
+        PANEL,
+    );
     c.stroke_round(
         x + 0.5,
         y + 0.5,
         w - 1.0,
         h - 1.0,
-        8.0,
+        RADIUS_CARD,
         a(meta.accent, 120),
         1.0,
     );
@@ -444,16 +452,16 @@ fn draw_trend_card(app: &mut App, c: &mut Canvas, x: f32, y: f32, w: f32, h: f32
     let total = tabs.iter().map(|t| t.1).sum::<f32>() + 6.0;
     let mut tx = x + w - 18.0 - total;
     let ty = y + 11.0;
-    c.fill_round(tx, ty, total, 32.0, 7.0, INSET);
-    c.stroke_round(tx + 0.5, ty + 0.5, total - 1.0, 31.0, 7.0, BORDER, 1.0);
+    c.fill_round(tx, ty, total, 32.0, 10.0, INSET);
+    c.stroke_round(tx + 0.5, ty + 0.5, total - 1.0, 31.0, 10.0, BORDER, 1.0);
     for (idx, (label, tw)) in tabs.iter().enumerate() {
         let hit = Hit::ChartTab(idx as u8);
         let active = app.chart_tab == idx as u8;
         let hovered = app.hover == Some(hit);
         if active {
-            c.fill_round(tx + 3.0, ty + 3.0, *tw, 26.0, 6.0, a(LIME, 30));
+            c.fill_round(tx + 3.0, ty + 3.0, *tw, 26.0, 8.0, a(LIME, 30));
         } else if hovered {
-            c.fill_round(tx + 3.0, ty + 3.0, *tw, 26.0, 6.0, PANEL_2);
+            c.fill_round(tx + 3.0, ty + 3.0, *tw, 26.0, 8.0, PANEL_2);
         }
         c.text(
             label,
@@ -549,7 +557,7 @@ fn draw_trend_card(app: &mut App, c: &mut Canvas, x: f32, y: f32, w: f32, h: f32
         w: w - 28.0,
         h: (h - 84.0).max(80.0),
     };
-    c.fill_round(bg.x, bg.y, bg.w, bg.h, 7.0, INSET);
+    c.fill_round(bg.x, bg.y, bg.w, bg.h, RADIUS_CONTROL, INSET);
     let plot = Area {
         x: bg.x + 46.0,
         y: bg.y + 12.0,

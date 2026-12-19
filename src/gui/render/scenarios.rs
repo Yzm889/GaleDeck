@@ -65,13 +65,13 @@ fn draw_scenario_card(
     let active = scenario_active(app, sid);
     let hovered = app.hover == Some(hit);
     if active {
-        c.fill_round(x, y, w, h, 8.0, meta.deep);
+        c.fill_round(x, y, w, h, RADIUS_CARD, meta.deep);
         c.stroke_round(
             x + 0.5,
             y + 0.5,
             w - 1.0,
             h - 1.0,
-            8.0,
+            RADIUS_CARD,
             a(meta.accent, 170),
             1.3,
         );
@@ -90,7 +90,7 @@ fn draw_scenario_card(
             y,
             w,
             h,
-            8.0,
+            RADIUS_CARD,
             if hovered { rgb(20, 25, 30) } else { PANEL },
         );
         c.stroke_round(
@@ -98,7 +98,7 @@ fn draw_scenario_card(
             y + 0.5,
             w - 1.0,
             h - 1.0,
-            8.0,
+            RADIUS_CARD,
             if hovered { a(meta.accent, 95) } else { BORDER },
             1.0,
         );
@@ -557,7 +557,7 @@ fn draw_automation_card(
             } else {
                 (MUTED, "尚未接管硬件：切换场景时会自动保存回滚基线")
             };
-            c.fill_round(x + 22.0, status_y, w - 44.0, 26.0, 8.0, INSET);
+            c.fill_round(x + 22.0, status_y, w - 44.0, 26.0, RADIUS_CONTROL, INSET);
             dot(c, x + 36.0, status_y + 13.0, 2.8, col);
             c.text(
                 txt,

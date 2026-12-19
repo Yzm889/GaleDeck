@@ -566,7 +566,12 @@ pub fn profile_style(id: u32) -> (&'static str, &'static str, u32) {
 
 // ---------- components ----------
 
+pub const RADIUS_CARD: f32 = 16.0;
+pub const RADIUS_CONTROL: f32 = 12.0;
+pub const RADIUS_SMALL: f32 = 10.0;
+
 pub fn card(c: &mut Canvas, x: f32, y: f32, w: f32, h: f32, r: f32) {
+    let r = r.max(RADIUS_CARD);
     c.fill_round(x, y, w, h, r, PANEL);
     c.stroke_round(x + 0.5, y + 0.5, w - 1.0, h - 1.0, r, BORDER, 1.0);
 }
@@ -606,10 +611,11 @@ pub fn chip(
     let tw = c.measure(text, size, false, SANS);
     let w = tw + 20.0;
     let h = size + 13.0;
-    // Compact engineering tags: small corner radius, never neon capsules.
-    c.fill_round(x, y, w, h, 4.0, bg);
+    // Soft capsule tags match the rounded modern surfaces around them.
+    let r = h / 2.0;
+    c.fill_round(x, y, w, h, r, bg);
     if border != 0 {
-        c.stroke_round(x + 0.5, y + 0.5, w - 1.0, h - 1.0, 4.0, border, 1.0);
+        c.stroke_round(x + 0.5, y + 0.5, w - 1.0, h - 1.0, r, border, 1.0);
     }
     c.text(text, x + 10.0, y + 4.5, size, fg, false, SANS, LEFT);
     w
@@ -677,7 +683,7 @@ pub fn button(
     hovered: bool,
     enabled: bool,
 ) {
-    let r = (h * 0.32).min(6.0);
+    let r = (h * 0.36).clamp(8.0, 12.0);
     let hovered = hovered && enabled;
     match kind {
         ButtonKind::Primary => {

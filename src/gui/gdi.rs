@@ -32,6 +32,10 @@ pub fn mix(a: u32, b: u32, t: f32) -> u32 {
     (0xFF00_0000) | (ch(16) << 16) | (ch(8) << 8) | ch(0)
 }
 
+fn rounded_radius(w: f32, h: f32, r: f32) -> f32 {
+    r.min(w / 2.0).min(h / 2.0).max(0.0)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TextAlign {
     Left,
@@ -259,12 +263,9 @@ impl Canvas {
             if GdipCreatePath(FillMode(1), &mut p).0 != 0 {
                 return std::ptr::null_mut();
             }
-            // Instrument-panel geometry: compact 8 px corners for large
-            // surfaces, while switches and pills keep their own small radius.
-            let r = if r > 14.0 { 8.0 } else { r }
-                .min(w / 2.0)
-                .min(h / 2.0)
-                .max(0.0);
+            // Honor the radius requested by each surface, clamped only by the
+            // rectangle's own half-size so rounded cards stay anti-aliased.
+            let r = rounded_radius(w, h, r);
             if r <= 0.01 {
                 let _ = GdipAddPathLine(p, x, y, x + w, y);
                 let _ = GdipAddPathLine(p, x + w, y, x + w, y + h);
@@ -744,3 +745,15 @@ impl Drop for Canvas {
 
 #[allow(dead_code)]
 fn _assert_send(_: *mut c_void) {}
+
+#[cfg(test)]
+mod tests {
+    use super::rounded_radius;
+
+    #[test]
+    fn cards_keep_modern_corner_radius() {
+        assert_eq!(rounded_radius(420.0, 260.0, 16.0), 16.0);
+        assert_eq!(rounded_radius(20.0, 20.0, 16.0), 10.0);
+        assert_eq!(rounded_radius(420.0, 260.0, -4.0), 0.0);
+    }
+}

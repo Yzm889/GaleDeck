@@ -264,13 +264,20 @@ fn draw_device_card(app: &mut App, c: &mut Canvas, x: f32, y: f32, w: f32, h: f3
     // Fixed safety summary keeps the device column useful even when firmware
     // exposes only a small number of sensors.
     let sy = y + h - footer_h - safety_h;
-    c.fill_round(x + 18.0, sy, w - 36.0, safety_h - 8.0, 8.0, INSET);
+    c.fill_round(
+        x + 18.0,
+        sy,
+        w - 36.0,
+        safety_h - 8.0,
+        RADIUS_CONTROL,
+        INSET,
+    );
     c.stroke_round(
         x + 18.5,
         sy + 0.5,
         w - 37.0,
         safety_h - 9.0,
-        8.0,
+        RADIUS_CONTROL,
         BORDER,
         1.0,
     );
@@ -518,7 +525,14 @@ fn draw_log_card(app: &mut App, c: &mut Canvas, x: f32, y: f32, w: f32, h: f32, 
         for idx in start..end {
             let entry = &app.logs[filtered[idx]];
             if idx % 2 == 1 {
-                c.fill_round(x + 14.0, ry - 2.0, w - 28.0, row_h, 6.0, rgb(16, 20, 24));
+                c.fill_round(
+                    x + 14.0,
+                    ry - 2.0,
+                    w - 28.0,
+                    row_h,
+                    RADIUS_SMALL,
+                    rgb(16, 20, 24),
+                );
             }
             let (col, label) = match entry.level {
                 LogLevel::Info => (BLUE, "INFO"),
@@ -528,7 +542,7 @@ fn draw_log_card(app: &mut App, c: &mut Canvas, x: f32, y: f32, w: f32, h: f32, 
                 LogLevel::Action => (CYAN, "ACT"),
             };
             c.text(&entry.time, x + 22.0, ry + 3.0, 10.2, DIM, false, NUM, LEFT);
-            c.fill_round(x + 88.0, ry + 2.0, 45.0, 17.0, 5.0, a(col, 24));
+            c.fill_round(x + 88.0, ry + 2.0, 45.0, 17.0, 8.5, a(col, 24));
             c.text(label, x + 110.5, ry + 4.2, 8.8, col, true, NUM, CENTER);
             let fitted = fit_text(c, &entry.message, 10.8, false, w - 148.0 - 22.0);
             c.text(
