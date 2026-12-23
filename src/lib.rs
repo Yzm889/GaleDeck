@@ -9,6 +9,7 @@ pub mod agent;
 pub mod backend;
 pub mod config;
 pub mod domain;
+pub mod memory;
 pub mod policy;
 pub mod smart;
 #[cfg(windows)]

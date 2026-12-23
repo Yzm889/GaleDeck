@@ -4,6 +4,10 @@
 use crate::backend::{compute_fan_targets, write_fan_group, Backend};
 use crate::config::{local_times, normalize_theme, unix_ms, AppPaths, Config, Rollback};
 use crate::domain::*;
+use crate::memory::{
+    automatic_mask, should_auto_clean, CleanTrigger, MemoryManager, MASK_ALL, MEMORY_INTERVAL_MAX,
+    MEMORY_INTERVAL_MIN, MEMORY_THRESHOLD_MAX, MEMORY_THRESHOLD_MIN,
+};
 use crate::policy::{decide_auto, AutoDecision, AutoInput, ControlMode, ThermalIntent};
 use crate::smart::{smart_demand, SmartController};
 use std::collections::VecDeque;
@@ -82,6 +86,12 @@ pub enum Command {
     SetAutoDelay(u64),
     /// Persist and apply a UI palette key (`cool`, `crimson`, `ember`).
     SetTheme(String),
+    SetMemoryAuto(bool),
+    SetMemoryThreshold(u8),
+    SetMemoryInterval(u32),
+    SetMemoryMask(u8),
+    /// Clean the configured scopes now, including any selected deep scopes.
+    CleanMemory,
     AddGame {
         name: String,
     },
@@ -243,6 +253,7 @@ struct Agent {
     smart: SmartController,
     smart_status: Option<SmartStatus>,
     last_smart_at: Option<Instant>,
+    memory: MemoryManager,
 }
 
 impl Agent {
@@ -304,6 +315,7 @@ impl Agent {
             ),
         };
         let gpu_base = captured_gpu_base.unwrap_or(current_gpu);
+        let memory = MemoryManager::new(caps.is_simulated());
         // v0.3 rollback journals predate GPU tuning. Upgrade them in place
         // before any offset can change; the current driver state is original.
         if let Some(mut rb) = existing_rb {
@@ -352,6 +364,7 @@ impl Agent {
             smart: SmartController::default(),
             smart_status: None,
             last_smart_at: None,
+            memory,
         })
     }
 
@@ -519,6 +532,71 @@ impl Agent {
                 }
                 self.emit_snapshot();
             }
+            Command::SetMemoryAuto(enabled) => {
+                self.cfg.memory_auto = enabled;
+                if let Err(e) = self.save_cfg() {
+                    self.log(LogLevel::Warn, e);
+                }
+                self.log(
+                    LogLevel::Info,
+                    if enabled {
+                        format!(
+                            "自动内存清理已开启：物理内存占用达到 {}% 时清理安全范围，两次之间至少间隔 {} 分钟；待机列表与修改页列表保留给手动清理",
+                            self.cfg.memory_threshold, self.cfg.memory_interval_min
+                        )
+                    } else {
+                        "自动内存清理已关闭，当前内存不会被主动回收".into()
+                    },
+                );
+                self.emit_snapshot();
+            }
+            Command::SetMemoryThreshold(pct) => {
+                self.cfg.memory_threshold = pct.clamp(MEMORY_THRESHOLD_MIN, MEMORY_THRESHOLD_MAX);
+                if let Err(e) = self.save_cfg() {
+                    self.log(LogLevel::Warn, e);
+                }
+                self.log(
+                    LogLevel::Info,
+                    format!("自动内存清理阈值设为 {}%", self.cfg.memory_threshold),
+                );
+                self.emit_snapshot();
+            }
+            Command::SetMemoryInterval(minutes) => {
+                self.cfg.memory_interval_min =
+                    minutes.clamp(MEMORY_INTERVAL_MIN, MEMORY_INTERVAL_MAX);
+                if let Err(e) = self.save_cfg() {
+                    self.log(LogLevel::Warn, e);
+                }
+                self.log(
+                    LogLevel::Info,
+                    format!(
+                        "自动内存清理最短间隔设为 {} 分钟",
+                        self.cfg.memory_interval_min
+                    ),
+                );
+                self.emit_snapshot();
+            }
+            Command::SetMemoryMask(mask) => {
+                let mask = mask & MASK_ALL;
+                if mask == 0 {
+                    self.log(LogLevel::Warn, "至少保留一个内存清理范围");
+                } else {
+                    self.cfg.memory_mask = mask;
+                    if let Err(e) = self.save_cfg() {
+                        self.log(LogLevel::Warn, e);
+                    }
+                    self.log(
+                        LogLevel::Info,
+                        format!("内存清理范围已更新（掩码 0x{mask:02X}）"),
+                    );
+                }
+                self.emit_snapshot();
+            }
+            Command::CleanMemory => {
+                let mask = self.cfg.memory_mask;
+                self.perform_memory_clean(CleanTrigger::Manual, mask);
+                self.emit_snapshot();
+            }
             Command::SetPowerLink(on) => {
                 self.cfg.power_link = on;
                 if let Err(e) = self.save_cfg() {
@@ -654,6 +732,67 @@ impl Agent {
         self.cfg
             .save(&self.paths)
             .map_err(|e| format!("保存配置失败：{e}"))
+    }
+
+    /// Execute a cleanup on the worker thread and publish one readable log
+    /// entry plus per-scope diagnostics for failures. A failed attempt starts
+    /// the cooldown too, so an unsupported scope cannot cause a retry loop.
+    fn perform_memory_clean(&mut self, trigger: CleanTrigger, mask: u8) {
+        match self.memory.clean(mask, trigger) {
+            Ok(report) => {
+                let prefix = match trigger {
+                    CleanTrigger::Manual => "内存清理",
+                    CleanTrigger::Auto => "自动内存清理",
+                };
+                let level = if report.ok {
+                    LogLevel::Good
+                } else {
+                    LogLevel::Warn
+                };
+                self.log(
+                    level,
+                    format!(
+                        "{prefix}：{}（{} ms）",
+                        report.summary(),
+                        report.duration_ms
+                    ),
+                );
+                for step in report.steps.iter().filter(|s| !s.ok) {
+                    self.log(
+                        LogLevel::Warn,
+                        format!("内存清理项「{}」失败：{}", step.scope.label(), step.detail),
+                    );
+                }
+            }
+            Err(e) => {
+                self.memory.defer_cooldown();
+                self.memory.status.error = Some(e.clone());
+                self.log(LogLevel::Error, format!("内存清理失败：{e}"));
+            }
+        }
+    }
+
+    /// High-water trigger with cooldown, mirroring Mem Reduct's automatic
+    /// timer. Deep scopes are always removed from this path, even when the
+    /// user's saved manual mask includes them.
+    fn run_memory_policy(&mut self) {
+        if !self.cfg.memory_auto || !self.memory.status.supported {
+            return;
+        }
+        if !should_auto_clean(
+            self.memory.status.used_pct,
+            self.cfg.memory_threshold,
+            self.memory.last_clean_at(),
+            Instant::now(),
+            self.cfg.memory_interval_min,
+        ) {
+            return;
+        }
+        let mask = automatic_mask(self.cfg.memory_mask);
+        if mask == 0 {
+            return;
+        }
+        self.perform_memory_clean(CleanTrigger::Auto, mask);
     }
 
     fn ensure_rollback(&mut self) -> Result<(), String> {
@@ -1602,6 +1741,10 @@ impl Agent {
             }
         }
         self.observe_fan_feedback(Instant::now());
+        // Memory pressure is independent of Dell's thermal interface, so this
+        // stays outside telem_ok and is refreshed on every worker tick.
+        self.memory.refresh();
+        self.run_memory_policy();
         if self.telem_ok {
             self.run_automation();
             self.run_fan_policy();
@@ -2034,6 +2177,15 @@ impl Agent {
     }
 
     fn emit_snapshot(&self) {
+        let mut memory = self.memory.status.clone();
+        memory.auto_enabled = self.cfg.memory_auto;
+        memory.threshold_pct = self.cfg.memory_threshold;
+        memory.interval_min = self.cfg.memory_interval_min;
+        memory.mask = self.cfg.memory_mask;
+        memory.next_clean_ms = self
+            .memory
+            .cooldown_remaining_ms(self.cfg.memory_interval_min)
+            .map(|ms| unix_ms().saturating_add(ms));
         let snap = Snapshot {
             seq: self.seq,
             wall_ms: unix_ms(),
@@ -2079,6 +2231,7 @@ impl Agent {
                 ControlMode::Manual
             },
             theme: self.cfg.theme.clone(),
+            memory,
         };
         let _ = self.tx.send(Event::Snapshot(Box::new(snap)));
     }
@@ -2798,5 +2951,40 @@ mod tests {
         assert!(events
             .iter()
             .any(|e| matches!(e, Event::Snapshot(s) if !s.telemetry_ok)));
+    }
+
+    #[test]
+    fn memory_auto_policy_needs_opt_in_uses_safe_mask_and_honors_cooldown() {
+        let (mut a, rx) = make_agent("memory-policy");
+        a.tick();
+        a.memory.set_simulated_usage(95);
+        a.cfg.memory_auto = false;
+        a.tick();
+        assert!(a.memory.status.last_result.is_none());
+
+        a.cfg.memory_auto = true;
+        a.cfg.memory_threshold = 90;
+        a.cfg.memory_interval_min = 30;
+        a.cfg.memory_mask = MASK_ALL;
+        a.tick();
+        let report = a.memory.status.last_result.clone().expect("auto clean");
+        assert!(report.ok && report.simulated);
+        assert_eq!(report.trigger, CleanTrigger::Auto);
+        assert_eq!(report.applied_mask, crate::memory::MASK_DEFAULT);
+        assert_eq!(a.cfg.memory_mask, MASK_ALL);
+        assert!(rx.try_iter().any(|e| matches!(
+            e,
+            Event::Snapshot(s)
+                if s.memory.mask == MASK_ALL && s.memory.last_result.as_ref().is_some_and(
+                    |r| r.trigger == CleanTrigger::Auto && r.applied_mask == crate::memory::MASK_DEFAULT
+                )
+        )));
+
+        // Physical memory is still above the threshold, but the cooldown blocks
+        // another cleanup until the configured interval has elapsed.
+        a.memory.set_simulated_usage(96);
+        let first_clean = a.memory.last_clean_at();
+        a.tick();
+        assert_eq!(a.memory.last_clean_at(), first_clean);
     }
 }

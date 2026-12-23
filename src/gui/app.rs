@@ -66,6 +66,7 @@ pub enum Page {
     Tuning = 3,
     Diagnostics = 4,
     Rules = 5,
+    Memory = 6,
 }
 
 impl Page {
@@ -79,6 +80,7 @@ impl Page {
             "rules" | "automation" | "presets" | "托管" | "预设" | "自动与预设" => {
                 Some(Page::Rules)
             }
+            "memory" | "ram" | "memreduct" | "内存" | "内存优化" => Some(Page::Memory),
             _ => None,
         }
     }
@@ -148,6 +150,11 @@ pub enum Hit {
     ToggleGpu,
     ApplyGpu,
     ResetGpu,
+    CleanMemory,
+    MemoryAuto,
+    MemoryThreshold(u8),
+    MemoryInterval(u32),
+    MemoryScope(usize),
 }
 
 #[derive(Clone, Debug)]
@@ -1069,6 +1076,32 @@ impl App {
                 self.toast("已还原 GPU 草稿为当前保存值", LogLevel::Info);
                 self.invalidate();
             }
+            Hit::CleanMemory => {
+                if self.snap.memory.supported {
+                    self.send(Command::CleanMemory);
+                } else {
+                    self.toast("当前环境无法读取物理内存", LogLevel::Warn);
+                }
+            }
+            Hit::MemoryAuto => {
+                self.send(Command::SetMemoryAuto(!self.snap.memory.auto_enabled));
+            }
+            Hit::MemoryThreshold(pct) => {
+                self.send(Command::SetMemoryThreshold(pct));
+            }
+            Hit::MemoryInterval(minutes) => {
+                self.send(Command::SetMemoryInterval(minutes));
+            }
+            Hit::MemoryScope(index) => {
+                if let Some(scope) = crate::memory::SCOPES.get(index) {
+                    let next = self.snap.memory.mask ^ scope.mask();
+                    if next & crate::memory::MASK_ALL == 0 {
+                        self.toast("至少保留一个内存清理范围", LogLevel::Warn);
+                    } else {
+                        self.send(Command::SetMemoryMask(next));
+                    }
+                }
+            }
             Hit::WinMin => unsafe {
                 let _ = ShowWindow(self.hwnd, SW_MINIMIZE);
             },
@@ -1430,6 +1463,9 @@ impl App {
                     0x36 => {
                         self.set_page(Page::Rules);
                     }
+                    0x37 => {
+                        self.set_page(Page::Memory);
+                    }
                     0x1B => {
                         self.drag = None;
                         self.hover = None;
@@ -1773,6 +1809,7 @@ fn placeholder_snapshot() -> Snapshot {
         notice: None,
         control_mode: crate::policy::ControlMode::Manual,
         theme: "cool".into(),
+        memory: crate::memory::MemoryStatus::default(),
     }
 }
 
@@ -1795,6 +1832,8 @@ fn demo_commands(action: &str) -> Vec<Command> {
         "theme-ember" | "ember" => vec![Command::SetTheme("ember".into())],
         "theme-cool" | "cool" => vec![Command::SetTheme("cool".into())],
         "telemetry" => vec![Command::SetTelemetry(true)],
+        "memory" | "memclean" => vec![Command::CleanMemory],
+        "memory-auto" => vec![Command::SetMemoryAuto(true)],
         "powerlink" => vec![Command::SetPowerLink(true)],
         "powertune" => vec![Command::ApplyPower(PowerSettings {
             boost_ac: 5,

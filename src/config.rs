@@ -79,6 +79,12 @@ pub struct Config {
     pub auto_delay_ms: u64,
     /// Persisted palette key (`cool`, `crimson`, `ember`).
     pub theme: String,
+    /// Background memory pressure cleaning (local preference, not exported).
+    pub memory_auto: bool,
+    pub memory_threshold: u8,
+    pub memory_interval_min: u32,
+    /// Scope bit mask; see `crate::memory::MASK_*`.
+    pub memory_mask: u8,
 }
 
 impl Default for Config {
@@ -102,6 +108,10 @@ impl Default for Config {
             close_to_tray: true,
             auto_delay_ms: 3000,
             theme: "cool".into(),
+            memory_auto: false,
+            memory_threshold: crate::memory::DEFAULT_MEMORY_THRESHOLD,
+            memory_interval_min: crate::memory::DEFAULT_MEMORY_INTERVAL_MIN,
+            memory_mask: crate::memory::MASK_DEFAULT,
             game_processes: [
                 "Cyberpunk2077.exe",
                 "GTA5.exe",
@@ -159,6 +169,34 @@ impl Config {
         }
         if let Some(v) = kv.get("theme") {
             cfg.theme = normalize_theme(v);
+        }
+        if let Some(v) = kv.get("memory_auto") {
+            cfg.memory_auto = parse_bool(v);
+        }
+        if let Some(v) = kv
+            .get("memory_threshold")
+            .and_then(|v| v.parse::<u16>().ok())
+        {
+            // Clamp before narrowing: 300 must become 95, not (300 as u8) = 44.
+            cfg.memory_threshold = v.clamp(
+                crate::memory::MEMORY_THRESHOLD_MIN as u16,
+                crate::memory::MEMORY_THRESHOLD_MAX as u16,
+            ) as u8;
+        }
+        if let Some(v) = kv
+            .get("memory_interval_min")
+            .and_then(|v| v.parse::<u32>().ok())
+        {
+            cfg.memory_interval_min = v.clamp(
+                crate::memory::MEMORY_INTERVAL_MIN,
+                crate::memory::MEMORY_INTERVAL_MAX,
+            );
+        }
+        if let Some(v) = kv.get("memory_mask").and_then(|v| v.parse::<u16>().ok()) {
+            let mask = v & 0xff;
+            if mask != 0 {
+                cfg.memory_mask = mask as u8;
+            }
         }
         if let Some(v) = kv.get("auto_delay_ms").and_then(|v| v.parse::<u64>().ok()) {
             cfg.auto_delay_ms = v.clamp(500, 30_000);
@@ -240,15 +278,28 @@ impl Config {
         let header = if preset {
             "# GaleDeck preset v1\npreset_version=1\n"
         } else {
-            "# GaleDeck configuration v6\n"
+            "# GaleDeck configuration v7\n"
         };
         let theme_line = if preset {
             String::new()
         } else {
             format!("theme={}\n", normalize_theme(&self.theme))
         };
+        // Memory policy is a machine-local preference like telemetry; a tuning
+        // preset must never opt someone into background memory cleanup.
+        let memory_lines = if preset {
+            String::new()
+        } else {
+            format!(
+                "memory_auto={}\nmemory_threshold={}\nmemory_interval_min={}\nmemory_mask={}\n",
+                b(self.memory_auto),
+                self.memory_threshold,
+                self.memory_interval_min,
+                self.memory_mask
+            )
+        };
         format!(
-            "{header}{theme_line}auto_enabled={}\nauto_game={}\nauto_battery={}\nauto_delay_ms={}\npower_link={}\ntelemetry_log={}\nclose_to_tray={}\n\
+            "{header}{theme_line}{memory_lines}auto_enabled={}\nauto_game={}\nauto_battery={}\nauto_delay_ms={}\npower_link={}\ntelemetry_log={}\nclose_to_tray={}\n\
  fan_mode={}\ngpu_tuning={}\ngpu_core_mhz={}\ngpu_mem_mhz={}\nmanual_cpu={}\nmanual_gpu={}\ncurve={}\ncurve_name={}\npoll_ms={}\n\
 game_processes={}\n\
 power_boost_ac={}\npower_boost_dc={}\npower_epp_ac={}\npower_epp_dc={}\npower_max_ac={}\npower_max_dc={}\n",
@@ -567,5 +618,26 @@ mod tests {
             paths.logs_dir().join("awcc-bridge-stderr.log")
         );
         let _ = fs::remove_dir_all(base);
+    }
+    #[test]
+    fn memory_policy_config_clamps_before_narrowing_and_stays_out_of_presets() {
+        let parsed = Config::parse_text(
+            "memory_auto=1\nmemory_threshold=300\nmemory_interval_min=9999\nmemory_mask=255\n",
+        );
+        assert!(parsed.memory_auto);
+        assert_eq!(parsed.memory_threshold, 95);
+        assert_eq!(parsed.memory_interval_min, 1440);
+        assert_eq!(parsed.memory_mask, 0xff);
+        assert_eq!(
+            Config::parse_text("memory_threshold=5\n").memory_threshold,
+            60
+        );
+        // A tuning preset carries neither machine-local memory policy nor opt-in state.
+        let preset = Config::default().to_text(true);
+        assert!(!preset.contains("memory_auto="));
+        assert!(!preset.contains("memory_threshold="));
+        assert!(!preset.contains("memory_interval_min="));
+        assert!(!preset.contains("memory_mask="));
+        assert!(Config::default().to_text(false).contains("memory_mask=231"));
     }
 }

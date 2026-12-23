@@ -2,19 +2,21 @@
 
 [English](README_EN.md) | [简体中文](README.md)
 
-An open-source, native performance control application for **Dell G-series** laptops. GaleDeck brings firmware thermal profiles, dual-fan control, Windows processor power policies, and **NVIDIA driver-level GPU clock offsets** into one interface, with feedback verification, automatic scenarios, tray residency, presets, and rollback.
+An open-source, native performance control application for **Dell G-series** laptops. GaleDeck brings firmware thermal profiles, dual-fan control, Windows processor power policies, **NVIDIA driver-level GPU clock offsets**, and **optional automatic memory cleanup** into one interface, with feedback verification, automatic scenarios, tray residency, presets, and rollback.
 
+> **v0.9.0 · Memory auto-cleanup and automatic high-integrity launch**: adds a **Memory** page and in-process Windows cleanup inspired by Mem Reduct's scope split, threshold, and cooldown policy. Automatic cleanup is off by default and excludes both deep scopes. If the EXE or its folder carries a Low integrity label, the launcher copies it to `%LOCALAPPDATA%\GaleDeck\bin`, marks the copy High, and relaunches it with the current desktop session's high-integrity token; no manual permission changes are needed. This release also fixes the volume file-cache refresh path and AWCC / memory-cleanup access from Low-label folders.
+>
 > **v0.8.1 · Theme-switch click fix and modern rounded UI**: the borderless window previously classified the theme switcher inside the title bar as a caption drag area, so clicks never reached the button. Painted interactive regions now resolve as client area first; Cool Steel Blue / Crimson Blue / Ember Blue cycle normally and persist. The GDI+ radius cap of 8 px was removed: cards now use 16 px corners, with matching rounded panels, inputs, buttons, navigation items and capsule controls; Windows 11 also rounds the outer frame via DWM corner preference.
 >
 > **v0.8.0 · Unified thermal policy engine, manual-priority lock, and themed motion**: adds an optional **Auto** mode that chooses between Quiet / Balanced / Performance (G) from power source, load, temperature, and foreground game, with debounce and hysteresis. Every manual mode remains available: choosing one immediately locks it, and Auto never takes control back. The title bar cycles through Cool Steel Blue / Crimson Blue / Ember Blue themes and persists the choice. CPU and GPU fan icons on the Home page spin at a rate driven by measured RPM, with low overhead and reduced-motion support. If the AWCC firmware interface is unavailable, GaleDeck can still start in degraded mode while other control paths remain usable.
 >
 > Auto mode is not a single hard-coded fan profile. It uses temperature and load as inputs: a plugged-in foreground game or sustained heavy load can move it into Performance (G), while battery or light load returns it to Quiet / Balanced. **Manual choice always has priority; Auto never overrides an explicit selection.** The legacy `smart` configuration key and CLI command remain compatibility aliases for Auto mode.
 
-![GaleDeck v0.8.1 Performance Overview](docs/screenshots/v081-home-red.png)
+![GaleDeck Performance Overview](docs/screenshots/v081-home-red.png)
 
-*The image above is generated with the simulated backend and shows the v0.8.1 Crimson Blue theme, modern rounded five-mode overview, and dual-fan state. The UI clearly marks “Simulated Telemetry / Simulated Backend.” Real hardware data and measurements appear below; see [live tuning screenshot](docs/screenshots/live-smart-high.png) for real-machine capture.*
+*The image above is generated with the simulated backend and shows the Crimson Blue theme, modern rounded five-mode overview, and dual-fan state introduced in v0.8.1. The UI clearly marks “Simulated Telemetry / Simulated Backend.” Real hardware data and measurements appear below; see [live tuning screenshot](docs/screenshots/live-smart-high.png) for real-machine capture.*
 
-Native **Rust + Win32 + GDI+**, with a windowed executable of about **0.95 MB**. No Electron, WebView2, .NET desktop framework, kernel driver, or GaleDeck system service. Source is released under GPL-3.0-or-later; the Rust side depends only on `windows 0.62.2`. GPU clock tuning is performed through `nvml.dll` supplied by the installed NVIDIA driver; no vendor binaries are bundled.
+Native **Rust + Win32 + GDI+**, with a windowed executable of about **1.0 MB**. No Electron, WebView2, .NET desktop framework, kernel driver, or GaleDeck system service. Source is released under GPL-3.0-or-later; the Rust side depends only on `windows 0.62.2`. GPU clock tuning is performed through `nvml.dll` supplied by the installed NVIDIA driver; no vendor binaries are bundled.
 
 ## Five Modes
 
@@ -92,6 +94,16 @@ Native **Rust + Win32 + GDI+**, with a windowed executable of about **0.95 MB**.
 
 ![Automation & Presets](docs/screenshots/rules.png)
 
+### 07 Memory Optimization
+
+- One page shows physical memory pressure, available / committed memory, current usage, and cache usage, with a scope selector and **Clean Now**. Scopes include working sets, system file cache, volume file caches, modified page list, full standby list, low-priority standby list, registry cache, and combined memory lists. The selection defines manual cleanup; automatic cleanup reuses its safe subset and always excludes the two deep scopes.
+- **Automatic cleanup is off by default**: threshold 75 / 80 / 85 / 90 / 95% (default 90%), minimum interval 5 / 15 / 30 / 60 / 120 minutes (default 30). When enabled, the Agent reads physical memory usage on its telemetry loop and cleans once when usage reaches the threshold and the cooldown has elapsed. Automatic runs always omit the full standby list and modified page list; both remain available for explicit manual cleanup. Every attempt resets the cooldown, so sustained high usage does not trigger repeated cleanup on each sample.
+- Cleanup runs in-process through Windows system interfaces: it does not terminate processes, inject into games, or install drivers or services. Real cleanup requires elevation; missing privileges or unsupported scopes are recorded in logs and the report. Released memory is the change in physical memory usage before vs. after cleanup and can be affected by concurrent allocation, asynchronous cache reclamation, or other load.
+- **Automatic recovery from Low-integrity folders**: Windows may attach a Low integrity label to downloaded files or folders. Even for an administrator account, a Low-integrity process is rejected by AWCC and volume-cache interfaces. When GaleDeck finds itself below High integrity, it copies the EXE to `%LOCALAPPDATA%\GaleDeck\bin\GaleDeck-<hash>.exe`, marks the copy High, and relaunches it using the current desktop session's high-integrity token. Normal environments still request UAC when elevation is needed. No manual folder permission changes or `icacls` commands are required.
+- The screenshot below is a real-backend manual cleanup on a Dell G15 5520 (high-integrity process, automatic cleanup off). Physical memory usage went from 43% to 24%, a 3.0 GB before/after difference. Working sets, system file cache, volume caches (4/4), low-priority standby pages, registry cache, and combined memory lists completed as six items. The reclaimed amount depends on current memory activity and is not guaranteed to repeat on every run or machine.
+
+![Memory Optimization: scopes, automatic policy, and latest cleanup](docs/screenshots/memory.png)
+
 ## Real Hardware Validation
 
 Test machine: **Dell G15 5520, i7-12700H + RTX 3060 Laptop, Windows 11 26100, NVIDIA driver 621.47, BIOS 1.44.0**. The data below comes from the real backend, not UI simulation.
@@ -167,13 +179,15 @@ Test machine: **Dell G15 5520, i7-12700H + RTX 3060 Laptop, Windows 11 26100, NV
 
 ## Quick Start
 
-1. Download the v0.8.1 standalone `GaleDeck.exe` (about 0.95 MB) from [Releases](https://github.com/Yzm889/GaleDeck/releases/latest) and place it in any ordinary writable folder. No installer or companion files are required. The release page also provides the complete win64 package and source archive.
-2. Double-click `GaleDeck.exe`; native UAC is requested when hardware writes are needed. To explore the UI only, run `GaleDeck.exe --simulate` — it requests no elevation and writes no hardware.
+1. Download the v0.9.0 standalone `GaleDeck.exe` (about 1.0 MB) from [Releases](https://github.com/Yzm889/GaleDeck/releases/latest) and place it in any ordinary writable folder. No installer or companion files are required. The release page also provides the complete win64 package and source archive.
+2. Double-click `GaleDeck.exe`; native UAC is requested when hardware writes are needed. To explore the UI only, run `GaleDeck.exe --simulate` — it requests no elevation and writes no hardware. When the folder or file carries a Low integrity label, the v0.9.0 build copies itself to `%LOCALAPPDATA%\GaleDeck\bin` and relaunches at high integrity without manual permission changes.
 3. The release GUI uses the Windows GUI subsystem. The AWCC bridge script is compiled into the EXE and runs hidden in memory through Windows PowerShell 5.1 `System.Management`; no visible console, Python, or .NET SDK is needed.
 4. Start with **Diagnostics & Logs**. Quiet / Normal validate firmware profiles; G applies the aggressive CPU policy, 100% dual fans, and GPU offset together. Auto starts conservative and escalates when load is high and thermal headroom exists. Close other vendor overclocking / tuning utilities first to avoid overriding each other.
 5. To stop keep-alive and clock tuning, right-click the tray icon and choose **Hand Back Firmware and Exit**, then wait for baseline restoration. By default X only hides to tray; after disabling tray residency in **Automation & Presets**, X exits directly.
 
 The complete ZIP also includes the matching `galedeck-cli.exe`. The standalone `GaleDeck.exe` is a GUI and does not print CLI output to a terminal.
+
+> The v0.9.0 release package includes Memory Optimization, Low-label self-healing launch, and the volume-cache fix.
 
 ## Command-Line Client
 
@@ -220,7 +234,7 @@ Default data directory: `%LOCALAPPDATA%\GaleDeck`; override with `--data-dir DIR
 
 | Path | Contents |
 | --- | --- |
-| `config.ini` | v6 configuration: automation, debounce, game list, tray, telemetry, fan mode, smart curve, manual values, CPU power drafts, GPU toggle and offsets, polling interval, and theme |
+| `config.ini` | v7 configuration: automation, debounce, game list, tray, telemetry, fan mode, smart curve, manual values, CPU power drafts, GPU toggle and offsets, polling interval, theme, and memory cleanup policy (`memory_auto`, `memory_threshold`, `memory_interval_min`, `memory_mask`) |
 | `rollback.ini` | First-captured profile, per-fan boost, CPU policy, and original GPU offsets; cleared after successful restoration |
 | `telemetry\telemetry-YYYY-MM-DD.csv` | Daily appended live telemetry; disable recording to stop |
 | `exports\galedeck-cli-*.csv` | `export` output; GUI session CSV uses a save dialog |
@@ -228,6 +242,7 @@ Default data directory: `%LOCALAPPDATA%\GaleDeck`; override with `--data-dir DIR
 | `logs\awcc-bridge-stderr.log` | PowerShell AWCC bridge stderr and per-attempt markers for diagnosing initialization failures |
 
 - Legacy v4 configs remain readable; `fan_mode=curve` and `curve_name=balanced` are interpreted as the smart closed loop / normal curve and rewritten to the new names when saved. Restoration returns GaleDeck's first pre-takeover baseline, not a factory reset.
+- Memory cleanup policy (automatic toggle, threshold, minimum interval, and scope mask) is machine-local and excluded from tuning presets. Automatic cleanup is off by default; the default safe mask is `0xE7`.
 - While hidden by **X**, Agent, keep-alive, smart control, and GPU offsets continue. **Tray Exit** queues `QuitGracefully`, restores the baseline, reports `Stopped`, and destroys the window with a 3-second fallback.
 - Forced termination, power loss, bluescreen, or OS suspend cannot perform automatic restoration; hardware or driver may retain the last values. On the next interactive GUI launch with a valid `rollback.ini`, a **“Unrestored Hardware State Found”** prompt appears: **Yes** immediately returns thermal policy, fan boost, CPU policy, and GPU offsets to baseline; **No** keeps the current state. You can also use `rollback` / **Restore Pre-Takeover State** at any time, or `galedeck-cli.exe gpu off` to restore only the GPU offsets. High RPM after exit may simply be mechanical inertia.
 
@@ -251,7 +266,7 @@ The optional GitHub Actions workflow `.github/workflows/windows.yml` runs `cargo
 
 Both builds share the same output target filename, so each build is copied immediately. `src/backend/awcc_bridge.ps1` is embedded via `include_str!`; `GALEDECK_AWCC_SCRIPT` is only for explicit test overrides. The complete ZIP contains GUI, CLI, script source copy, license, README, screenshots, and protocol docs.
 
-Release validation covers five-scenario mapping and legacy config compatibility, curve bounds, 92°C failsafe, config round-trip, CPU ranges, Worker ordering and CSV, embedded bridge, G dual-path periodic rewrite and drift recovery, RPM thresholds, automatic debounce and manual priority, preset export / import and malformed-file rejection, GPU lifecycle and out-of-range rejection. v0.5 added smart-loop load feed-forward / ramp-down / curve floor, entry and exit hysteresis, battery non-escalation, thermal pullback and re-confirmation, plus Agent lifecycle tests for applying and releasing GPU offsets. v0.6.2 added single-instance mutex rejection / reacquisition and duplicate-launch notice tests. v0.7.0 added startup argument detection, startup-failure copy, startup-log append, log-directory creation, AWCC startup backoff, and the pending-rollback prompt toggle. v0.8.0 added the policy engine (`src/policy.rs`, 23 pure-logic tests including Auto decisions, manual lock, dwell, and failsafe metadata), theme remapping tests, fan-animation math tests, Auto command / manual-lock tests, and theme persistence round-trip tests. v0.8.1 fixed title-bar action regions being classified as caption drag, added two window hit-test regression tests, and removed the 8 px GDI+ corner-radius cap with a radius regression test. Current Release totals: **GUI 77 + 4 passed**, **CLI 77 + 3 passed**, 0 failed. Additional real-machine acceptance covers CLI, GUI screenshots, tray exit, independent NVML read-back, CUDA benchmark, duplicate launch, minimized restore, second-process exit, and post-release relaunch.
+Validation covers five-scenario mapping and legacy config compatibility, curve bounds, 92°C failsafe, config round-trip, CPU ranges, Worker ordering and CSV, embedded bridge, G dual-path periodic rewrite and drift recovery, RPM thresholds, automatic debounce and manual priority, preset export / import and malformed-file rejection, GPU lifecycle and out-of-range rejection. v0.5 added smart-loop load feed-forward / ramp-down / curve floor, entry and exit hysteresis, battery non-escalation, thermal pullback and re-confirmation, plus Agent lifecycle tests for applying and releasing GPU offsets. v0.6.2 added single-instance mutex rejection / reacquisition and duplicate-launch notice tests. v0.7.0 added startup argument detection, startup-failure copy, startup-log append, log-directory creation, AWCC startup backoff, and the pending-rollback prompt toggle. v0.8.0 added the policy engine (`src/policy.rs`, 23 pure-logic tests including Auto decisions, manual lock, dwell, and failsafe metadata), theme remapping tests, fan-animation math tests, Auto command / manual-lock tests, and theme persistence round-trip tests. v0.8.1 fixed title-bar action regions being classified as caption drag, added two window hit-test regression tests, and removed the 8 px GDI+ corner-radius cap with a radius regression test. Memory cleanup adds nine tests covering struct ABI layouts, the safe mask, threshold / cooldown gating, simulated release, config bounds, and the Agent automatic policy. Current tests (Release build, `--locked --offline`): library tests for both GUI and CLI report **85 passed / 0 failed / 1 ignored**; entry-point tests report 4 passed for GUI and 3 for CLI, all passing. The ignored test is the explicit opt-in real-memory smoke test. Real-hardware validation: a high-integrity manual cleanup went from 43% to 24%, a 3.0 GB before/after difference, with 4/4 volume caches refreshed. Additional acceptance covers CLI, GUI screenshots, tray exit, independent NVML read-back, CUDA benchmark, duplicate launch, minimized restore, second-process exit, post-release relaunch, and low-priority standby reclamation in a separate elevated process: one run dropped physical memory usage by 17 MB, while a repeat reported 0 B, consistent with release figures varying with system activity.
 
 ## Architecture
 
@@ -260,17 +275,18 @@ GaleDeck.exe (Win32 / GDI+ / Per-Monitor V2 / Shell_NotifyIcon / native file dia
    │ UI: drawing, hit testing, text input, Command dispatch; never writes hardware directly
    ▼
 Agent single hardware thread · state machine + config/presets/telemetry + baseline rollback
-   Five scenarios / CPU policy / debounced automation / thermal policy / G 100% 320ms keep-alive / RPM verification / GPU offsets / overheat protection / CSV
+   Five scenarios / CPU policy / debounced automation / thermal policy / G 100% 320ms keep-alive / RPM verification / GPU offsets / memory cleanup / overheat protection / CSV
    │ trait Backend
    ├─ MockBackend (deterministic simulation, no hardware access)
    └─ RealBackend (Windows)
-        ├─ Native Rust: Power API, CPU counters, battery, foreground process, nvidia-smi
+        ├─ Native Rust: Power API, CPU counters, battery, foreground process, nvidia-smi, NtSetSystemInformation / volume flush
         ├─ Dynamically loaded nvml.dll → Get/SetClockOffsets + per-item read-back
         ├─ Hidden PowerShell 5.1 (CREATE_NO_WINDOW, no external script)
         └─ System.Management → root\wmi:AWCCWmiMethodFunction (three allow-listed methods)
 ```
 
 - The automatic policy engine lives in `src/policy.rs` as deterministic pure logic with dedicated unit tests; the Agent reads telemetry and applies duties, CPU policy, and GPU tiers, while failures still follow the existing fallback and rollback paths. The legacy smart control law remains in `src/smart.rs` for the adaptive cooling path.
+- Memory cleanup lives in `src/memory.rs` and borrows Mem Reduct's scope / bitmask split plus threshold-and-cooldown policy. The Agent Worker calls `run_memory_policy()` after each telemetry round; when automatic cleanup is enabled and physical memory usage reaches the threshold with the cooldown elapsed, it cleans only the configured safe scopes on the Worker thread, then publishes the report and logs. The automatic path forcibly removes the full standby list and modified page list without changing the saved manual mask; failed items and unavailable memory privileges are recorded individually.
 - GUI single-instance ownership lives in `src/gui/instance.rs`, acquiring a named kernel mutex for the current session before creating the backend and window. Window-class lookup is used only to bring up an existing UI and to recognize older-version windows without a mutex during upgrades. The kernel releases ownership on exit or crash.
 - The vendor AWCC ACPI provider rejects the ordinary `windows-rs` COM proxy, so only the three allow-listed methods cross a thin bridge; everything else is native. The bridge has no network access, writes no temporary files, and is cleaned up on exit.
 - Deeper protocol, NVML structures, control parameters, preset fields, and state machines are documented in [docs/PROTOCOL.md](docs/PROTOCOL.md).
@@ -279,6 +295,7 @@ Agent single hardware thread · state machine + config/presets/telemetry + basel
 
 - **Validated model**: Dell G15 5520 / BIOS 1.44.0 / RTX 3060 Laptop / NVIDIA driver 621.47 at test time. Other G-series EC profiles, sensors, and boost limits may differ. On non-Dell machines or systems without AWCC, the real GUI reports backend initialization failure; `--simulate` remains available to explore the UI.
 - **GPU tuning uses only the NVIDIA NVML path**: when the driver or device lacks support, the UI marks it unavailable while CPU / fan control continue. Smart / Auto modes can still control fans and enabled CPU policy; a failed GPU write logs a warning and never falsely claims the offset took effect. Driver current values, requested values, and applied state are shown separately. The driver may dynamically adjust actual clock due to power, temperature, load, game, or driver policy; read-back proves the offset was accepted, not a permanent clock lock or a speedup in every application. No AMD / Intel GPU tuning, voltage control, power-limit changes, clock locking, or vBIOS modification is provided.
+- **Memory cleanup depends on Windows system interfaces and privileges**: real cleanup requires elevation and enables memory privileges on the thread token; missing privileges or unsupported scopes fail and are recorded, while the simulated backend's released amount is a deterministic demo value. The full standby list and modified page list are explicit manual deep scopes excluded from automatic cleaning; purging standby pages may make later file reads hit disk again, and flushing modified pages may raise disk I/O. Releasing memory does not guarantee a higher game frame rate or less stutter, and repeated cleanup does not push usage below the system's real working set.
 - Automatic game detection only selects G when connected to AC. Manually selecting G or independently applying GPU offsets in Performance Tuning takes effect as requested and is not automatically canceled on battery; using AC is recommended.
 - Overclocking gains and stability depend on the individual GPU, cooling, and workload. The local short integer-throughput gain and temperature readings are not guaranteed on other machines or in long gaming sessions. If a driver reset, visual artifacts, abnormal temperature, or instability occurs, turn tuning off in the UI or use `gpu off` / `rollback`; do not run another overclocking tool that modifies the same offsets simultaneously.
 - Smart / automatic control is heuristic rather than model-predictive and does not guarantee entering the performance tier on every machine. At 88°C, on battery, or with unsupported driver paths it stays in the daily tier and strengthens cooling. GPU utilization depends on `nvidia-smi` telemetry; when telemetry is missing it is treated as 0, while the temperature curve and 92°C protection still apply independently. Short fluctuations in `nvidia-smi` or sensors can change load estimates.

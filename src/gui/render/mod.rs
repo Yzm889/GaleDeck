@@ -4,6 +4,7 @@
 mod cooling;
 mod dashboard;
 mod diagnostics;
+mod memory;
 mod rules;
 mod scenarios;
 mod tuning;
@@ -51,6 +52,7 @@ impl App {
             Page::Tuning => tuning::render(self, c, area),
             Page::Diagnostics => diagnostics::render(self, c, area),
             Page::Rules => rules::render(self, c, area),
+            Page::Memory => memory::render(self, c, area),
         }
         let enter = self.page_enter_progress();
         if enter < 1.0 {
@@ -333,11 +335,11 @@ impl App {
             Icon::Sliders,
             4,
         );
-        c.text("系统", 30.0, 386.0, 10.5, DIM, true, SANS, LEFT);
+        c.text("系统", 30.0, 374.0, 10.5, DIM, true, SANS, LEFT);
         self.nav_item(
             c,
             14.0,
-            408.0,
+            396.0,
             Page::Diagnostics,
             "诊断与日志",
             "DIAGNOSTICS",
@@ -347,16 +349,26 @@ impl App {
         self.nav_item(
             c,
             14.0,
-            458.0,
+            446.0,
             Page::Rules,
             "自动与预设",
             "AUTOMATION & PRESETS",
             Icon::Folder,
             6,
         );
+        self.nav_item(
+            c,
+            14.0,
+            496.0,
+            Page::Memory,
+            "内存优化",
+            "MEMORY",
+            Icon::Memory,
+            7,
+        );
 
         // Bottom: device card + telemetry status.
-        let card_y = (h - 178.0).max(500.0);
+        let card_y = (h - 168.0).max(536.0);
         let cx = 18.0;
         let cw = SIDEBAR_W - 36.0;
         c.fill_round(cx, card_y, cw, 96.0, 16.0, rgb(20, 25, 30));

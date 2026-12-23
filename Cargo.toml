@@ -1,6 +1,6 @@
 [package]
 name = "galedeck"
-version = "0.8.1"
+version = "0.9.0"
 edition = "2021"
 rust-version = "1.82"
 description = "GaleDeck - a lightweight native performance center for Dell G-series laptops"
@@ -33,6 +33,7 @@ windows = { version = "0.62.2", features = [
   "Win32_System_LibraryLoader",
   "Win32_System_Ole",
   "Win32_System_Power",
+  "Win32_System_ProcessStatus",
   "Win32_System_Registry",
   "Win32_System_SystemInformation",
   "Win32_System_Threading",

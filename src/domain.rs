@@ -1,5 +1,6 @@
 //! Shared, platform-neutral data model for GaleDeck.
 
+use crate::memory::MemoryStatus;
 use crate::policy::ControlMode;
 use std::fmt;
 
@@ -532,6 +533,8 @@ pub struct Snapshot {
     pub control_mode: ControlMode,
     /// Persisted UI palette key (`cool`, `crimson`, `ember`).
     pub theme: String,
+    /// Native memory readings, policy and last cleanup report.
+    pub memory: MemoryStatus,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

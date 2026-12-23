@@ -289,14 +289,14 @@ fn launch_gui(raw: &[String]) -> Result<(), String> {
         i += 1;
     }
     #[cfg(all(windows, feature = "windows-gui"))]
-    if !a.simulate && !gui_process_is_elevated() {
+    if !a.simulate && !gui_process_is_high_integrity() {
         // Check before asking for UAC, so launching a second time while the
         // real instance is already running does not prompt for elevation.
         if gui::instance::already_running()? {
             gui::instance::notify_existing_instance();
             return Ok(());
         }
-        // Real firmware control needs an elevated token. Request it directly
+        // Real firmware control needs a high-integrity token. Request it directly
         // from the windowed executable: no console window, no launcher script.
         // The probe above is released before relaunch; the elevated child
         // acquires the real guard in the block below.
@@ -335,48 +335,68 @@ fn launch_gui(raw: &[String]) -> Result<(), String> {
 }
 
 #[cfg(all(windows, feature = "windows-gui"))]
-fn gui_process_is_elevated() -> bool {
-    use windows::Win32::Foundation::{CloseHandle, HANDLE};
+unsafe fn token_integrity_rid(token: windows::Win32::Foundation::HANDLE) -> Option<u32> {
+    use std::ffi::c_void;
     use windows::Win32::Security::{
-        GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY,
+        GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, TokenIntegrityLevel,
+        TOKEN_MANDATORY_LABEL,
     };
+    let mut needed = 0u32;
+    let _ = GetTokenInformation(token, TokenIntegrityLevel, None, 0, &mut needed);
+    if needed == 0 {
+        return None;
+    }
+    // TOKEN_MANDATORY_LABEL starts with a pointer, so keep the buffer
+    // pointer-aligned instead of using Vec<u8>.
+    let word = std::mem::size_of::<usize>();
+    let mut buffer = vec![0usize; (needed as usize + word - 1) / word];
+    let mut returned = 0u32;
+    GetTokenInformation(
+        token,
+        TokenIntegrityLevel,
+        Some(buffer.as_mut_ptr() as *mut c_void),
+        needed,
+        &mut returned,
+    )
+    .ok()?;
+    let label = &*(buffer.as_ptr() as *const TOKEN_MANDATORY_LABEL);
+    let count = *GetSidSubAuthorityCount(label.Label.Sid);
+    if count == 0 {
+        return None;
+    }
+    Some(*GetSidSubAuthority(label.Label.Sid, (count as u32) - 1))
+}
+
+#[cfg(all(windows, feature = "windows-gui"))]
+fn process_integrity_rid() -> Option<u32> {
+    use windows::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows::Win32::Security::TOKEN_QUERY;
     use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
     unsafe {
         let mut token = HANDLE::default();
         if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).is_err() {
-            return false;
+            return None;
         }
-        let mut elevation = TOKEN_ELEVATION::default();
-        let mut returned = 0u32;
-        let result = GetTokenInformation(
-            token,
-            TokenElevation,
-            Some(&mut elevation as *mut _ as *mut std::ffi::c_void),
-            std::mem::size_of::<TOKEN_ELEVATION>() as u32,
-            &mut returned,
-        );
+        let rid = token_integrity_rid(token);
         let _ = CloseHandle(token);
-        result.is_ok() && elevation.TokenIsElevated != 0
+        rid
     }
 }
 
 #[cfg(all(windows, feature = "windows-gui"))]
-fn relaunch_gui_elevated() -> Result<(), String> {
-    use std::os::windows::ffi::OsStrExt;
-    use windows::core::PCWSTR;
-    use windows::Win32::UI::Shell::ShellExecuteW;
-    use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+fn gui_process_is_high_integrity() -> bool {
+    // SECURITY_MANDATORY_HIGH_RID (0x3000): the AWCC ACPI-WMI provider
+    // rejects invocation from low-integrity processes even when the token's
+    // TokenElevation flag is set (for example when the EXE carries a Low
+    // mandatory label inherited from its folder).
+    process_integrity_rid().map_or(false, |rid| rid >= 0x3000)
+}
 
-    let exe = std::env::current_exe().map_err(|e| format!("定位 GaleDeck.exe：{e}"))?;
-    let exe_w: Vec<u16> = exe
-        .as_os_str()
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect();
-    // Re-quote the original Unicode arguments using the CommandLineToArgvW
-    // backslash/quote rules, so paths with spaces and Chinese names survive.
+#[cfg(all(windows, feature = "windows-gui"))]
+fn windows_arg_line(args: &[std::ffi::OsString]) -> String {
+    use std::os::windows::ffi::OsStrExt;
     let mut params: Vec<u16> = Vec::new();
-    for (index, arg) in std::env::args_os().skip(1).enumerate() {
+    for (index, arg) in args.iter().enumerate() {
         if index > 0 {
             params.push(b' ' as u16);
         }
@@ -408,6 +428,521 @@ fn relaunch_gui_elevated() -> Result<(), String> {
             params.extend(std::iter::repeat(b'\\' as u16).take(backslashes));
         }
     }
+    String::from_utf16_lossy(&params)
+}
+
+#[cfg(all(windows, feature = "windows-gui"))]
+fn ps_quote(text: &str) -> String {
+    format!("'{}'", text.replace('\'', "''"))
+}
+
+#[cfg(all(windows, feature = "windows-gui"))]
+fn fnv1a_file(path: &std::path::Path) -> std::io::Result<u64> {
+    use std::io::Read;
+    let mut file = std::fs::File::open(path)?;
+    let mut buffer = [0u8; 64 * 1024];
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    loop {
+        let read = file.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        for byte in &buffer[..read] {
+            hash ^= u64::from(*byte);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+    Ok(hash)
+}
+
+#[cfg(all(windows, feature = "windows-gui"))]
+fn base64_encode(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity((bytes.len() + 2) / 3 * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0];
+        let b1 = chunk.get(1).copied().unwrap_or(0);
+        let b2 = chunk.get(2).copied().unwrap_or(0);
+        out.push(TABLE[(b0 >> 2) as usize] as char);
+        out.push(TABLE[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[(((b1 & 0x0f) << 2) | (b2 >> 6)) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[(b2 & 0x3f) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+#[cfg(all(windows, feature = "windows-gui"))]
+fn powershell_executable() -> std::path::PathBuf {
+    if let Some(root) = std::env::var_os("SystemRoot") {
+        let candidate = std::path::PathBuf::from(root)
+            .join("System32")
+            .join("WindowsPowerShell")
+            .join("v1.0")
+            .join("powershell.exe");
+        if candidate.is_file() {
+            return candidate;
+        }
+    }
+    std::path::PathBuf::from("powershell.exe")
+}
+
+#[cfg(all(windows, feature = "windows-gui"))]
+unsafe fn token_user_buffer(token: windows::Win32::Foundation::HANDLE) -> Option<Vec<usize>> {
+    use std::ffi::c_void;
+    use windows::Win32::Security::{GetTokenInformation, TokenUser};
+    let mut needed = 0u32;
+    let _ = GetTokenInformation(token, TokenUser, None, 0, &mut needed);
+    if needed == 0 {
+        return None;
+    }
+    let word = std::mem::size_of::<usize>();
+    let mut buffer = vec![0usize; (needed as usize + word - 1) / word];
+    let mut returned = 0u32;
+    GetTokenInformation(
+        token,
+        TokenUser,
+        Some(buffer.as_mut_ptr() as *mut c_void),
+        needed,
+        &mut returned,
+    )
+    .ok()?;
+    Some(buffer)
+}
+
+#[cfg(all(windows, feature = "windows-gui"))]
+fn enable_current_process_privilege(name: &str) {
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::{CloseHandle, HANDLE, LUID};
+    use windows::Win32::Security::{
+        AdjustTokenPrivileges, LookupPrivilegeValueW, LUID_AND_ATTRIBUTES, SE_PRIVILEGE_ENABLED,
+        TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES, TOKEN_QUERY,
+    };
+    use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    let name_w: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe {
+        let mut token = HANDLE::default();
+        if OpenProcessToken(
+            GetCurrentProcess(),
+            TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY,
+            &mut token,
+        )
+        .is_err()
+        {
+            return;
+        }
+        let mut luid = LUID::default();
+        if LookupPrivilegeValueW(PCWSTR(std::ptr::null()), PCWSTR(name_w.as_ptr()), &mut luid)
+            .is_ok()
+        {
+            let privileges = TOKEN_PRIVILEGES {
+                PrivilegeCount: 1,
+                Privileges: [LUID_AND_ATTRIBUTES {
+                    Luid: luid,
+                    Attributes: SE_PRIVILEGE_ENABLED,
+                }],
+            };
+            let _ = AdjustTokenPrivileges(token, false, Some(&privileges), 0, None, None);
+        }
+        let _ = CloseHandle(token);
+    }
+}
+
+#[cfg(all(windows, feature = "windows-gui"))]
+unsafe fn primary_token_for_pid(
+    pid: u32,
+    own_sid: windows::Win32::Security::PSID,
+) -> Option<(
+    windows::Win32::Foundation::HANDLE,
+    windows::Win32::Foundation::HANDLE,
+)> {
+    use windows::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows::Win32::Security::{
+        DuplicateTokenEx, EqualSid, SecurityImpersonation, TokenImpersonation, TokenPrimary,
+        TOKEN_ACCESS_MASK, TOKEN_DUPLICATE, TOKEN_QUERY, TOKEN_USER,
+    };
+    use windows::Win32::System::Threading::{
+        OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+    let mut token = HANDLE::default();
+    if OpenProcessToken(process, TOKEN_QUERY | TOKEN_DUPLICATE, &mut token).is_err() {
+        let _ = CloseHandle(process);
+        return None;
+    }
+    let mut tokens = None;
+    if token_integrity_rid(token).map_or(false, |rid| rid >= 0x3000) {
+        if let Some(user_buffer) = token_user_buffer(token) {
+            let user_sid = (*(user_buffer.as_ptr() as *const TOKEN_USER)).User.Sid;
+            if EqualSid(user_sid, own_sid).is_ok() {
+                let mut duplicated = HANDLE::default();
+                if DuplicateTokenEx(
+                    token,
+                    TOKEN_ACCESS_MASK(0x0200_0000),
+                    None,
+                    SecurityImpersonation,
+                    TokenPrimary,
+                    &mut duplicated,
+                )
+                .is_ok()
+                {
+                    let mut impersonation = HANDLE::default();
+                    if DuplicateTokenEx(
+                        token,
+                        TOKEN_ACCESS_MASK(0x0200_0000),
+                        None,
+                        SecurityImpersonation,
+                        TokenImpersonation,
+                        &mut impersonation,
+                    )
+                    .is_ok()
+                    {
+                        tokens = Some((duplicated, impersonation));
+                    } else {
+                        let _ = CloseHandle(duplicated);
+                    }
+                }
+            }
+        }
+    }
+    let _ = CloseHandle(token);
+    let _ = CloseHandle(process);
+    tokens
+}
+
+#[cfg(all(windows, feature = "windows-gui"))]
+unsafe fn high_integrity_shell_tokens() -> Option<(
+    windows::Win32::Foundation::HANDLE,
+    windows::Win32::Foundation::HANDLE,
+)> {
+    use windows::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows::Win32::Security::{TOKEN_QUERY, TOKEN_USER};
+    use windows::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+        TH32CS_SNAPPROCESS,
+    };
+    use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    use windows::Win32::UI::WindowsAndMessaging::{GetShellWindow, GetWindowThreadProcessId};
+
+    let mut self_token = HANDLE::default();
+    if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut self_token).is_err() {
+        return None;
+    }
+    let own_user = token_user_buffer(self_token);
+    let _ = CloseHandle(self_token);
+    let own_user = own_user?;
+    let own_sid = (*(own_user.as_ptr() as *const TOKEN_USER)).User.Sid;
+
+    let mut pids = Vec::new();
+    let shell = GetShellWindow();
+    if !shell.0.is_null() {
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(shell, Some(&mut pid));
+        if pid != 0 {
+            pids.push(pid);
+        }
+    }
+    // GetShellWindow normally identifies the current user's Explorer. The
+    // process snapshot is a fallback for stripped shells; reject other users
+    // and non-High tokens before duplicating anything.
+    if let Ok(snapshot) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) {
+        let mut entry = PROCESSENTRY32W::default();
+        entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+        if Process32FirstW(snapshot, &mut entry).is_ok() {
+            loop {
+                let len = entry
+                    .szExeFile
+                    .iter()
+                    .position(|&ch| ch == 0)
+                    .unwrap_or(entry.szExeFile.len());
+                let name = String::from_utf16_lossy(&entry.szExeFile[..len]);
+                if name.eq_ignore_ascii_case("explorer.exe") && !pids.contains(&entry.th32ProcessID)
+                {
+                    pids.push(entry.th32ProcessID);
+                }
+                if Process32NextW(snapshot, &mut entry).is_err() {
+                    break;
+                }
+            }
+        }
+        let _ = CloseHandle(snapshot);
+    }
+    for pid in pids {
+        if let Some(tokens) = primary_token_for_pid(pid, own_sid) {
+            return Some(tokens);
+        }
+    }
+    None
+}
+
+#[cfg(all(windows, feature = "windows-gui"))]
+fn environment_block_with(name: &str, value: &str) -> Vec<u16> {
+    use std::os::windows::ffi::OsStrExt;
+
+    let mut vars: Vec<(std::ffi::OsString, std::ffi::OsString)> = std::env::vars_os()
+        .filter(|(key, _)| !key.eq_ignore_ascii_case(name))
+        .collect();
+    vars.push((
+        std::ffi::OsString::from(name),
+        std::ffi::OsString::from(value),
+    ));
+    vars.sort_by_key(|(key, _)| key.to_string_lossy().to_uppercase());
+    let mut block = Vec::new();
+    for (key, value) in vars {
+        block.extend(key.encode_wide());
+        block.push(u16::from(b'='));
+        block.extend(value.encode_wide());
+        block.push(0);
+    }
+    block.push(0);
+    block
+}
+
+#[cfg(all(windows, feature = "windows-gui"))]
+fn launch_powershell_with_desktop_token(
+    file: &std::path::Path,
+    parameters: &str,
+    script_b64: &str,
+) -> Result<(), String> {
+    use windows::core::{PCWSTR, PWSTR};
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::Security::RevertToSelf;
+    use windows::Win32::System::Threading::{
+        CreateProcessWithTokenW, GetExitCodeProcess, SetThreadToken, WaitForSingleObject,
+        CREATE_NO_WINDOW, CREATE_PROCESS_LOGON_FLAGS, CREATE_UNICODE_ENVIRONMENT,
+        LOGON_WITH_PROFILE, PROCESS_INFORMATION, STARTUPINFOW,
+    };
+
+    // UAC-disabled administrator sessions keep a High-integrity Explorer token
+    // even when the launched EXE itself is clamped to Low by a file label.
+    // ShellExecute("runas") then does not raise the integrity level, so reuse
+    // the current user's existing desktop token to start the helper.
+    enable_current_process_privilege("SeImpersonatePrivilege");
+    let (token, impersonation) = unsafe { high_integrity_shell_tokens() }
+        .ok_or_else(|| "未找到可用的高完整性桌面令牌".to_string())?;
+    // CreateProcessWithTokenW checks the effective caller identity. At Low
+    // integrity it returns Access Denied even with a perfectly valid primary
+    // token; impersonating the same desktop user first makes the call succeed.
+    if unsafe { SetThreadToken(None, Some(impersonation)) }.is_err() {
+        unsafe {
+            let _ = CloseHandle(impersonation);
+            let _ = CloseHandle(token);
+        }
+        return Err("无法切换到高完整性桌面令牌".to_string());
+    }
+    // CreateProcessWithTokenW rejects command lines longer than 1024
+    // characters. Keep the command line fixed and short; hand the staging
+    // script to the helper through an explicit environment block instead.
+    let env_block = environment_block_with("GALEDECK_RELAUNCH", script_b64);
+    // `parameters` is already a raw PowerShell option line. Quote only the
+    // executable: wrapping the whole option line in one pair of quotes would
+    // make PowerShell treat -NoProfile ... -EncodedCommand as a single token.
+    let option_line = format!("\"{}\" {}", file.to_string_lossy(), parameters);
+    let mut command_line: Vec<u16> = option_line
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let desktop: Vec<u16> = "winsta0\\default"
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut startup = STARTUPINFOW::default();
+    startup.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
+    startup.lpDesktop = PWSTR(desktop.as_ptr() as *mut u16);
+    let mut process = PROCESS_INFORMATION::default();
+    let creation_flags = CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT;
+    let mut result = unsafe {
+        CreateProcessWithTokenW(
+            token,
+            LOGON_WITH_PROFILE,
+            PCWSTR(std::ptr::null()),
+            Some(PWSTR(command_line.as_mut_ptr())),
+            creation_flags,
+            Some(env_block.as_ptr() as *const core::ffi::c_void),
+            PCWSTR(std::ptr::null()),
+            &startup,
+            &mut process,
+        )
+    };
+    if result.is_err() {
+        result = unsafe {
+            CreateProcessWithTokenW(
+                token,
+                CREATE_PROCESS_LOGON_FLAGS(0),
+                PCWSTR(std::ptr::null()),
+                Some(PWSTR(command_line.as_mut_ptr())),
+                creation_flags,
+                Some(env_block.as_ptr() as *const core::ffi::c_void),
+                PCWSTR(std::ptr::null()),
+                &startup,
+                &mut process,
+            )
+        };
+    }
+    unsafe {
+        let _ = RevertToSelf();
+        let _ = CloseHandle(impersonation);
+        let _ = CloseHandle(token);
+    }
+    match result {
+        Ok(()) => {
+            // The helper exits immediately after Start-Process returns. Wait
+            // for it so a failed staging/icacls step can fall back instead of
+            // silently closing the launcher without opening any window.
+            let wait = unsafe { WaitForSingleObject(process.hProcess, 10_000) };
+            let mut exit_code = u32::MAX;
+            let exit_code_ok =
+                unsafe { GetExitCodeProcess(process.hProcess, &mut exit_code) }.is_ok();
+            unsafe {
+                let _ = CloseHandle(process.hProcess);
+                let _ = CloseHandle(process.hThread);
+            }
+            if wait.0 == 0 && exit_code_ok && exit_code == 0 {
+                Ok(())
+            } else {
+                Err(format!(
+                    "提升辅助进程未成功完成（等待={}，退出码={exit_code}）",
+                    wait.0
+                ))
+            }
+        }
+        Err(error) => Err(format!("通过桌面令牌启动提升进程失败：{error}")),
+    }
+}
+
+#[cfg(all(windows, feature = "windows-gui"))]
+fn relaunch_gui_from_restricted_file() -> Result<(), String> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::core::PCWSTR;
+    use windows::Win32::UI::Shell::ShellExecuteW;
+    use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
+
+    let exe = std::env::current_exe().map_err(|e| format!("定位 GaleDeck.exe：{e}"))?;
+    // A Low mandatory label on the EXE (for example inherited from an archive
+    // extracted in a sandboxed/Low-labeled folder) clamps the new process to
+    // Low integrity even after UAC. Stage a hash-named copy under the user's
+    // normal LocalAppData directory, then let that copy start elevated.
+    let digest = fnv1a_file(&exe).map_err(|e| format!("读取 GaleDeck.exe：{e}"))?;
+    let leaf = format!("GaleDeck-{digest:016x}.exe");
+    let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    let arg_line = windows_arg_line(&args);
+    let cwd = std::env::current_dir()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let script = format!(
+        r#"$ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
+$src = {src}
+$dir = Join-Path $env:LOCALAPPDATA 'GaleDeck\bin'
+New-Item -ItemType Directory -Force -Path $dir | Out-Null
+$dst = Join-Path $dir {leaf}
+if (Test-Path -LiteralPath $dst) {{ Remove-Item -LiteralPath $dst -Force -ErrorAction SilentlyContinue }}
+if (-not (Test-Path -LiteralPath $dst)) {{ Copy-Item -LiteralPath $src -Destination $dst -Force }}
+# High, not Medium: a Medium-labeled copy would cap the child at Medium and
+# make GaleDeck's integrity check immediately relaunch it again.
+& (Join-Path $env:SystemRoot 'System32\icacls.exe') $dst /setintegritylevel H *> $null
+if ($LASTEXITCODE -ne 0) {{ throw "无法设置文件完整性标签 ($LASTEXITCODE)" }}
+Get-ChildItem -LiteralPath $dir -Filter 'GaleDeck-*.exe' -File -ErrorAction SilentlyContinue |
+    Where-Object {{ $_.FullName -ne $dst }} |
+    Remove-Item -Force -ErrorAction SilentlyContinue
+$wd = {cwd}
+$argLine = {arg_line}
+if ($wd -ne '' -and (Test-Path -LiteralPath $wd)) {{
+    if ($argLine -eq '') {{ Start-Process -FilePath $dst -WorkingDirectory $wd }}
+    else {{ Start-Process -FilePath $dst -ArgumentList $argLine -WorkingDirectory $wd }}
+}} else {{
+    if ($argLine -eq '') {{ Start-Process -FilePath $dst }}
+    else {{ Start-Process -FilePath $dst -ArgumentList $argLine }}
+}}
+"#,
+        src = ps_quote(&exe.to_string_lossy()),
+        leaf = ps_quote(&leaf),
+        cwd = ps_quote(&cwd),
+        arg_line = ps_quote(&arg_line),
+    );
+    // CreateProcessWithTokenW caps lpCommandLine at 1024 characters, while
+    // Windows environment variables have a much larger limit. Keep the
+    // command line to a tiny fixed loader and pass the actual staging script
+    // as a UTF-8 base64 environment value.
+    let script_b64 = base64_encode(script.as_bytes());
+    let bootstrap =
+        "iex([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($env:GALEDECK_RELAUNCH)))";
+    let encoded_bytes: Vec<u8> = bootstrap
+        .encode_utf16()
+        .flat_map(|unit| unit.to_le_bytes())
+        .collect();
+    let parameters = format!(
+        "-NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -EncodedCommand {}",
+        base64_encode(&encoded_bytes)
+    );
+    let file = powershell_executable();
+    let file_w: Vec<u16> = file
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let params_w: Vec<u16> = parameters
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    // Prefer the current user's High desktop token. This works when UAC is
+    // disabled and the process/file is still clamped to Low integrity, where
+    // a plain "runas" helper would remain Low and silently fail.
+    let desktop_error = launch_powershell_with_desktop_token(&file, &parameters, &script_b64).err();
+    if desktop_error.is_none() {
+        return Ok(());
+    }
+    let verb: Vec<u16> = "runas\0".encode_utf16().collect();
+    let result = unsafe {
+        ShellExecuteW(
+            None,
+            PCWSTR(verb.as_ptr()),
+            PCWSTR(file_w.as_ptr()),
+            PCWSTR(params_w.as_ptr()),
+            None,
+            SW_HIDE,
+        )
+    };
+    let code = result.0 as isize;
+    if code > 32 {
+        Ok(())
+    } else if code == 5 {
+        Err("用户取消了管理员授权（UAC）".into())
+    } else {
+        Err(format!(
+            "请求管理员授权失败（ShellExecuteW={code}）；高完整性桌面令牌启动失败：{}",
+            desktop_error.unwrap_or_default()
+        ))
+    }
+}
+
+#[cfg(all(windows, feature = "windows-gui"))]
+fn relaunch_gui_elevated() -> Result<(), String> {
+    if process_integrity_rid().map_or(true, |rid| rid < 0x2000) {
+        return relaunch_gui_from_restricted_file();
+    }
+    use std::os::windows::ffi::OsStrExt;
+    use windows::core::PCWSTR;
+    use windows::Win32::UI::Shell::ShellExecuteW;
+    use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+    let exe = std::env::current_exe().map_err(|e| format!("定位 GaleDeck.exe：{e}"))?;
+    let exe_w: Vec<u16> = exe
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    // Re-quote the original Unicode arguments using the CommandLineToArgvW
+    // backslash/quote rules, so paths with spaces and Chinese names survive.
+    let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    let mut params: Vec<u16> = windows_arg_line(&args).encode_utf16().collect();
     params.push(0);
     let verb: Vec<u16> = "runas\0".encode_utf16().collect();
     let result = unsafe {
