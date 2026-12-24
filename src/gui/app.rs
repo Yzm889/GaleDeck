@@ -36,8 +36,9 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 pub const SIDEBAR_W: f32 = 242.0;
 pub const TITLE_H: f32 = 62.0;
 pub const GAMES_PER_PAGE: usize = 10;
-pub const PAGE_TRANSITION_MS: u64 = 220;
+pub const PAGE_TRANSITION_MS: u64 = 200;
 pub const TOAST_TRANSITION_MS: u64 = 160;
+pub const CLICK_FLASH_MS: u64 = 150;
 const APP_ICON_RESOURCE: usize = 1;
 
 /// Load a size-matched frame from the embedded RT_GROUP_ICON. The returned
@@ -157,7 +158,7 @@ pub enum Hit {
     MemoryScope(usize),
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
 pub struct Region {
     pub x: f32,
     pub y: f32,
@@ -301,6 +302,8 @@ pub struct App {
     pub(crate) scale: f32,
     pub(crate) page: Page,
     pub(crate) page_entered_at: Instant,
+    pub(crate) page_dir: i8,
+    pub(crate) click_flash: Option<(Region, Instant)>,
     pub(crate) motion_reduced: bool,
     pub(crate) snap: Snapshot,
     pub(crate) history: VecDeque<HistoryPoint>,
@@ -369,6 +372,8 @@ impl App {
             scale: 1.0,
             page,
             page_entered_at: Instant::now(),
+            page_dir: 1,
+            click_flash: None,
             motion_reduced: reduced_motion_preferred(),
             snap: placeholder_snapshot(),
             history: VecDeque::new(),
@@ -446,10 +451,14 @@ impl App {
     }
 
     fn set_page(&mut self, page: Page) -> bool {
+        let old_order = self.page as u8;
+        let new_order = page as u8;
         let changed = self.page != page;
         self.page = page;
         if changed {
+            self.page_dir = if new_order >= old_order { 1 } else { -1 };
             self.page_entered_at = Instant::now();
+            self.click_flash = None;
         }
         changed
     }
@@ -475,8 +484,23 @@ impl App {
             .unwrap_or(1.0)
     }
 
+    pub(crate) fn click_flash_progress(&self) -> f32 {
+        self.click_flash
+            .as_ref()
+            .map(|(_, at)| {
+                transition_progress(
+                    at.elapsed().as_millis(),
+                    CLICK_FLASH_MS,
+                    self.motion_reduced,
+                )
+            })
+            .unwrap_or(1.0)
+    }
+
     fn animation_active(&self) -> bool {
-        self.page_enter_progress() < 1.0 || self.toast_enter_progress() < 1.0
+        self.page_enter_progress() < 1.0
+            || self.toast_enter_progress() < 1.0
+            || self.click_flash_progress() < 1.0
     }
 
     /// Dashboard fans spin only while visible and not in reduced-motion mode.
@@ -1416,7 +1440,14 @@ impl App {
             WM_LBUTTONDOWN => {
                 let x = (lparam.0 & 0xFFFF) as i16 as f32 / self.scale;
                 let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32 / self.scale;
+                // Sliders already have drag/pressed visual states of their own;
+                // avoid painting a second overlay over the track and thumb.
+                self.click_flash = self
+                    .hit_at(x, y)
+                    .filter(|region| !matches!(region.hit, Hit::Slider(_)))
+                    .map(|region| (region, Instant::now()));
                 self.on_click(x, y);
+                self.invalidate();
                 Some(LRESULT(0))
             }
             WM_LBUTTONUP => {

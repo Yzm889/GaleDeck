@@ -136,7 +136,9 @@ impl Canvas {
             }
             let _ = GdipSetSmoothingMode(g, SmoothingMode(4));
             let _ = GdipSetPixelOffsetMode(g, PixelOffsetMode(2));
-            let _ = GdipSetTextRenderingHint(g, TextRenderingHint(3));
+            // ClearType grid fitting keeps small CJK glyphs readable on LCDs;
+            // the previous anti-alias-grid mode looked rough at 100% DPI.
+            let _ = GdipSetTextRenderingHint(g, TextRenderingHint(5));
             let _ = GdipSetInterpolationMode(g, InterpolationMode(7));
             if (scale - 1.0).abs() > 0.001 {
                 let _ = GdipScaleWorldTransform(g, scale, scale, MatrixOrderAppend);
@@ -146,10 +148,22 @@ impl Canvas {
             let _ = GdipSetStringFormatFlags(fmt, 0x1000); // NoWrap
             let _ = GdipSetStringFormatAlign(fmt, StringAlignment(0));
             let _ = GdipSetStringFormatLineAlign(fmt, StringAlignment(0));
-            let fam_sans = load_family(&["Microsoft YaHei UI", "Microsoft YaHei", "Segoe UI"])
-                .unwrap_or(std::ptr::null_mut());
-            let fam_num = load_family(&["Bahnschrift", "Segoe UI", "Microsoft YaHei UI"])
-                .unwrap_or(std::ptr::null_mut());
+            let fam_sans = load_family(&[
+                "Noto Sans SC",
+                "Microsoft YaHei UI",
+                "Microsoft YaHei",
+                "Segoe UI Variable Text",
+                "Segoe UI",
+            ])
+            .unwrap_or(std::ptr::null_mut());
+            let fam_num = load_family(&[
+                "Noto Sans SC",
+                "Segoe UI Variable Text",
+                "Bahnschrift",
+                "Cascadia Mono",
+                "Microsoft YaHei UI",
+            ])
+            .unwrap_or(std::ptr::null_mut());
             Some(Self {
                 w,
                 h,

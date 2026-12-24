@@ -45,26 +45,33 @@ impl App {
             w: (self.canvas_w as f32 - SIDEBAR_W - 64.0).max(1.0),
             h: (self.canvas_h as f32 - top - 24.0).max(1.0),
         };
-        match self.page {
-            Page::Dashboard => dashboard::render(self, c, area),
-            Page::Cooling => cooling::render(self, c, area),
-            Page::Scenarios => scenarios::render(self, c, area),
-            Page::Tuning => tuning::render(self, c, area),
-            Page::Diagnostics => diagnostics::render(self, c, area),
-            Page::Rules => rules::render(self, c, area),
-            Page::Memory => memory::render(self, c, area),
-        }
         let enter = self.page_enter_progress();
-        if enter < 1.0 {
-            let veil_alpha = ((1.0 - enter) * 255.0).round() as u8;
-            c.fill_rect(
-                SIDEBAR_W,
-                TITLE_H,
-                (self.canvas_w as f32 - SIDEBAR_W).max(1.0),
-                (self.canvas_h as f32 - TITLE_H).max(1.0),
-                a(BG, veil_alpha),
-            );
+        let travel = if self.motion_reduced {
+            0.0
+        } else {
+            (1.0 - enter) * 10.0 * self.page_dir as f32
+        };
+        c.clip_rect(
+            SIDEBAR_W,
+            TITLE_H,
+            (self.canvas_w as f32 - SIDEBAR_W).max(1.0),
+            (self.canvas_h as f32 - TITLE_H).max(1.0),
+        );
+        let animated_area = Area {
+            x: area.x + travel,
+            ..area
+        };
+        match self.page {
+            Page::Dashboard => dashboard::render(self, c, animated_area),
+            Page::Cooling => cooling::render(self, c, animated_area),
+            Page::Scenarios => scenarios::render(self, c, animated_area),
+            Page::Tuning => tuning::render(self, c, animated_area),
+            Page::Diagnostics => diagnostics::render(self, c, animated_area),
+            Page::Rules => rules::render(self, c, animated_area),
+            Page::Memory => memory::render(self, c, animated_area),
         }
+        c.reset_clip();
+        self.draw_click_flash(c);
         self.draw_window_controls(c);
         self.draw_toast(c);
     }
@@ -561,6 +568,29 @@ impl App {
             LEFT,
         );
         self.region(x, y, w, h, Hit::Nav(page));
+    }
+
+    fn draw_click_flash(&self, c: &mut Canvas) {
+        let Some((region, _)) = self.click_flash else {
+            return;
+        };
+        let progress = self.click_flash_progress();
+        if progress >= 1.0 {
+            return;
+        }
+        let alpha = ((1.0 - progress) * 18.0).round() as u8;
+        if alpha == 0 {
+            return;
+        }
+        let radius = (region.h * 0.28).clamp(6.0, 14.0);
+        c.fill_round(
+            region.x,
+            region.y,
+            region.w,
+            region.h,
+            radius,
+            a(TEXT, alpha),
+        );
     }
 
     fn draw_toast(&mut self, c: &mut Canvas) {
